@@ -1,3 +1,2 @@
-*.ttc filter=lfs diff=lfs merge=lfs -text
 resource/fonts/*.ttc filter=lfs diff=lfs merge=lfs -text
 resource/fonts/*.ttf filter=lfs diff=lfs merge=lfs -text
