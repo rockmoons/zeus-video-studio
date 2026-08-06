@@ -3,6 +3,7 @@ import io
 import os
 import random
 import gc
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -23,7 +24,7 @@ from moviepy import (
     afx,
 )
 from moviepy.video.tools.subtitles import SubtitlesClip
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 from app.config import config
 from app.models import const
@@ -762,6 +763,92 @@ def combine_videos(
     return combined_video_path
 
 
+def pad_to_aspect(input_path: str, output_path: str, aspect: VideoAspect) -> str:
+    """
+    将任意分辨率视频适配到目标画幅，四周用模糊虚化背景填充。
+
+    数字人视频的分辨率由形象（avatar）决定，可能与任务选择的画幅不一致。
+    主体完整缩放适配，剩余区域使用主体模糊放大背景填充（vox-design 同款
+    blur-fill 风格），避免黑边并保留画面完整性。目标画幅已在本地生成时
+    直接复制，避免无谓的重编码损失画质。
+    """
+    target_aspect = VideoAspect(aspect)
+    video_width, video_height = target_aspect.to_resolution()
+    output_dir = os.path.dirname(os.path.abspath(output_path))
+    os.makedirs(output_dir, exist_ok=True)
+
+    try:
+        clip = _open_video_clip_quietly(input_path)
+        clip_width, clip_height = clip.size
+        close_clip(clip)
+    except Exception as exc:
+        raise RuntimeError(f"failed to inspect input video: {exc!s}") from exc
+
+    if (clip_width, clip_height) == (video_width, video_height):
+        shutil.copyfile(input_path, output_path)
+        logger.info(
+            f"video already matches target aspect, copied: "
+            f"{input_path} => {output_path}"
+        )
+        return output_path
+
+    filter_complex = (
+        "[0:v]split[s0][s1];"
+        f"[s0]scale={video_width}:{video_height}:force_original_aspect_ratio=increase,"
+        f"crop={video_width}:{video_height},boxblur=26:2,eq=brightness=-0.05[bg];"
+        f"[s1]scale={video_width}:{video_height}:force_original_aspect_ratio=decrease[fg];"
+        "[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1[v]"
+    )
+
+    def build_command(codec: str) -> list[str]:
+        return [
+            utils.get_ffmpeg_binary(),
+            "-nostdin",
+            "-v",
+            "error",
+            "-y",
+            "-i",
+            input_path,
+            "-filter_complex",
+            filter_complex,
+            "-map",
+            "[v]",
+            "-c:v",
+            codec,
+            "-pix_fmt",
+            "yuv420p",
+            "-r",
+            str(fps),
+            output_path,
+        ]
+
+    def run_pad(codec: str) -> str:
+        result = subprocess.run(
+            build_command(codec),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if result.returncode != 0:
+            error_message = (result.stderr or result.stdout or "").strip()
+            raise RuntimeError(error_message or "ffmpeg pad-to-aspect failed")
+        return codec
+
+    try:
+        effective_codec = _get_effective_video_codec()
+        try:
+            return run_pad(effective_codec)
+        except Exception as exc:
+            if effective_codec == _DEFAULT_VIDEO_CODEC:
+                raise
+            result_codec = run_pad(_DEFAULT_VIDEO_CODEC)
+            _disable_runtime_video_codec(effective_codec, str(exc))
+            return result_codec
+    except Exception as exc:
+        logger.error(f"failed to pad video to aspect: {exc!s}")
+        raise
+
+
 def wrap_text(text, max_width, font="Arial", fontsize=60):
     # 字幕换行必须在真正创建 TextClip 前完成，否则 MoviePy 只会按原始文本
     # 计算渲染区域。这里用 PIL 按当前字体和字号测量宽度，确保每一行都尽量
@@ -841,6 +928,116 @@ def wrap_text(text, max_width, font="Arial", fontsize=60):
     result = "\n".join(line.strip() for line in lines if line.strip()).strip()
     height = len(lines) * height
     return result, height
+
+
+def _vox_wrap_text(text: str, font: ImageFont.FreeTypeFont, max_width: int) -> list[str]:
+    """
+    Vox 纸艺风字幕的中英文自适应换行。
+
+    含空格的语言按词换行；中文等无空格文本逐字符换行（与 vox-design 一致），
+    避免把整句当作一个不可断开的 token 溢出画面。
+    """
+    text = str(text or "").strip()
+    if not text:
+        return []
+
+    has_spaces = any(ch.isspace() for ch in text)
+    tokens = text.split() if has_spaces else list(text)
+    separator = " " if has_spaces else ""
+    lines, current = [], ""
+    for token in tokens:
+        trial = f"{current}{separator if current else ''}{token}"
+        if font.getlength(trial) <= max_width:
+            current = trial
+        else:
+            if current:
+                lines.append(current)
+            current = token
+    if current:
+        lines.append(current)
+    return lines
+
+
+def _create_vox_text_clip(
+    subtitle_item,
+    params: VideoParams,
+    font_path: str,
+    video_width: int,
+    video_height: int,
+) -> ImageClip:
+    """
+    Vox 纸艺风字幕：Pillow 渲染白字深边 + 柔阴影透明 PNG，转 MoviePy ImageClip。
+
+    参照 vox-design 的 white 字幕风格；仍尊重现有字幕设置（字体、字号、
+    文字/描边颜色、位置）。渲染结果与现有时间轴、位置逻辑保持一致。
+    """
+    phrase = subtitle_item[1]
+    font_size = int(params.font_size)
+    max_width = int(video_width * 0.9)
+    font = ImageFont.truetype(font_path, font_size)
+
+    lines = _vox_wrap_text(phrase, font, max_width)
+    line_height = int(font_size * 1.3)
+    text_color = str(params.text_fore_color or "#FFFFFF")
+    stroke_color = str(params.stroke_color or "#000000")
+    stroke_width = max(2, round(font_size * 0.08))
+    pad_x = int(font_size * 0.6)
+    pad_y = int(font_size * 0.4)
+    width = min(max_width + 2 * pad_x, video_width)
+    height = line_height * len(lines) + 2 * pad_y
+
+    # 柔阴影层：深色描边文字整体高斯模糊，再与正文合成。
+    shadow = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    shadow_draw = ImageDraw.Draw(shadow)
+    for index, line in enumerate(lines):
+        line_width = shadow_draw.textlength(line, font=font)
+        x = (width - line_width) / 2
+        y = pad_y + index * line_height
+        shadow_draw.text(
+            (x + 2, y + 3),
+            line,
+            font=font,
+            fill=(0, 0, 0, 175),
+            stroke_width=stroke_width,
+            stroke_fill=(0, 0, 0, 175),
+        )
+    shadow = shadow.filter(ImageFilter.GaussianBlur(4))
+
+    img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    img = Image.alpha_composite(img, shadow)
+    draw = ImageDraw.Draw(img)
+    for index, line in enumerate(lines):
+        line_width = draw.textlength(line, font=font)
+        x = (width - line_width) / 2
+        y = pad_y + index * line_height
+        draw.text(
+            (x, y),
+            line,
+            font=font,
+            fill=text_color,
+            stroke_width=stroke_width,
+            stroke_fill=stroke_color,
+        )
+
+    clip = ImageClip(np.array(img), transparent=True)
+    duration = subtitle_item[0][1] - subtitle_item[0][0]
+    clip = clip.with_start(subtitle_item[0][0])
+    clip = clip.with_end(subtitle_item[0][1])
+    clip = clip.with_duration(duration)
+    if params.subtitle_position == "bottom":
+        clip = clip.with_position(("center", video_height * 0.95 - clip.h))
+    elif params.subtitle_position == "top":
+        clip = clip.with_position(("center", video_height * 0.05))
+    elif params.subtitle_position == "custom":
+        margin = 10
+        max_y = video_height - clip.h - margin
+        min_y = margin
+        custom_y = (video_height - clip.h) * (params.custom_position / 100)
+        custom_y = max(min_y, min(custom_y, max_y))
+        clip = clip.with_position(("center", custom_y))
+    else:  # center
+        clip = clip.with_position(("center", "center"))
+    return clip
 
 
 def _hex_to_rgb(color: str) -> tuple[int, int, int]:
@@ -1194,8 +1391,20 @@ def generate_video(
                 )
             )
             text_clips = []
+            vox_renderer = (
+                getattr(params, "subtitle_renderer", "moviepy") == "vox"
+            )
             for item in sub.subtitles:
-                clip = create_text_clip(subtitle_item=item)
+                if vox_renderer:
+                    clip = _create_vox_text_clip(
+                        subtitle_item=item,
+                        params=params,
+                        font_path=font_path,
+                        video_width=video_width,
+                        video_height=video_height,
+                    )
+                else:
+                    clip = create_text_clip(subtitle_item=item)
                 text_clips.append(clip)
             video_clip = CompositeVideoClip([video_clip, *text_clips])
             clip_stack.callback(video_clip.close)

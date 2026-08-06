@@ -1,4 +1,4 @@
-# MoneyPrinterTurbo configuration example.
+# Zeus configuration example.
 # The app copies this file to config.toml on first run. Keep API keys and other
 # credentials in config.toml; do not commit your local config.toml.
 
@@ -71,6 +71,19 @@ sonilo_api_key = ""
 sonilo_base_url = "https://api.sonilo.com"
 # 单次生成流连续无数据时的最长等待秒数；它不是整个请求的总耗时上限。
 sonilo_timeout = 600
+
+# Hifly digital human (飞影数字人) video generation.
+# Create an API token at https://hifly.cc/setting (个人中心 -> API 明细), or set
+# the HIFLY_API_KEY environment variable instead. Each video creation consumes
+# credits; check the balance at the same page.
+hifly_api_key = ""
+hifly_base_url = "https://hfw-api.hifly.cc"
+# 单次请求读取超时秒数。
+hifly_timeout = 600
+# 等待数字人视频生成时的轮询间隔秒数。
+hifly_poll_interval = 15
+# 单个数字人视频任务的最长等待秒数。
+hifly_max_wait_seconds = 1800
 
 # -----------------------------------------------------------------------------
 # LLM Providers / 大模型提供商
@@ -350,3 +363,18 @@ hide_log = false
 # subtitle_background_enabled = false
 # subtitle_background_color = "#000000"
 # rounded_subtitle_background = false
+
+[douyin]
+# 抖音链接文案提取（rockmoons 平台 API，www.rockmoons.com 注册获取 APIKey）
+apikey = ""
+# base_url = "https://api.rockmoons.com/blade-links/openapi/plugin"
+# timeout = 30
+# max_audio_mb = 50
+
+[publish]
+# 短视频平台一键发布（本地浏览器引擎 social-auto-upload，支持抖音/小红书/B站/视频号）
+chrome_path = ""
+headless = true
+concurrency = 2
+platform_interval_seconds = 10
+sau_dir = "social-auto-upload"

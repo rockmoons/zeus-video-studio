@@ -1,15 +1,29 @@
 import os
 import sys
+import tempfile
 import threading
 import unittest
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
 from app.models import const
 from app.services.state import MemoryState, RedisState
+
+
+def _fresh_memory_state() -> MemoryState:
+    """创建不读取真实磁盘 storage/tasks 的 MemoryState。
+
+    MemoryState 构造时会从 utils.task_dir() 恢复已完成任务；指向临时空目录
+    可隔离与 8080 常驻服务共写的 storage，避免测试断言受磁盘任务数干扰。
+    """
+    with tempfile.TemporaryDirectory() as tmp, patch(
+        "app.utils.utils.task_dir", return_value=tmp
+    ):
+        return MemoryState()
 
 
 class _FakeRedis:
@@ -73,7 +87,7 @@ class _FakeRedis:
 
 class TestMemoryState(unittest.TestCase):
     def test_get_task_and_get_all_tasks_return_isolated_snapshots(self):
-        state = MemoryState()
+        state = _fresh_memory_state()
         state.update_task(
             "task-1",
             state=const.TASK_STATE_PROCESSING,
@@ -91,7 +105,7 @@ class TestMemoryState(unittest.TestCase):
         self.assertEqual(state.get_task("task-1")["videos"], ["first.mp4"])
 
     def test_concurrent_memory_updates_are_preserved(self):
-        state = MemoryState()
+        state = _fresh_memory_state()
         thread_count = 5
         tasks_per_thread = 50
 

@@ -548,6 +548,10 @@ class TestTaskService(unittest.TestCase):
             voice_name="test-voice",
         )
         state = MemoryState()
+        # 与真实流水线一致：任务先登记再执行；失败更新不会重建已删除任务。
+        state.update_task(
+            task_id, state=tm.const.TASK_STATE_PROCESSING, progress=0
+        )
 
         try:
             with (
@@ -588,6 +592,8 @@ class TestTaskService(unittest.TestCase):
                 "1\n00:00:00,000 --> 00:00:01,000\nHello world.\n\n",
                 encoding="utf-8",
             )
+            # create() 契约：成功返回 True，失败返回 False
+            return True
 
         try:
             with (
@@ -1584,6 +1590,233 @@ class TestTaskService(unittest.TestCase):
         result = tm.start(task_id=task_id, params=params)
         print(result)
     
+
+
+class TestHiflyTaskIntegration(unittest.TestCase):
+    """hifly 数字人模式的任务编排测试（音频驱动 + 文本驱动）。"""
+
+    def test_get_video_materials_hifly_audio_drive_uses_audio_generator(self):
+        params = VideoParams(
+            video_subject="test",
+            video_source="hifly",
+            digital_human_avatar="av_1",
+        )
+        with (
+            # hifly_api_key 为纯用户级配置：测试环境无用户快照，补一个测试 key
+            # 绕过「Token 未配置」校验（平台 config.toml 不再持有 key），并
+            # mock 积分预检与生成，避免真实网络调用
+            patch.object(tm.hifly, "get_api_key", return_value="test-hifly-key"),
+            patch.object(tm.hifly, "test_connection", return_value=100),
+            patch.object(
+                tm.hifly,
+                "generate_digital_human_video",
+                return_value="/tmp/dh.mp4",
+            ) as audio_generator,
+            patch.object(tm.sm.state, "update_task"),
+        ):
+            result = tm.get_video_materials(
+                "task-1", params, "", 0, audio_file="/tmp/audio.mp3"
+            )
+        self.assertEqual(result, ["/tmp/dh.mp4"])
+        self.assertEqual(
+            audio_generator.call_args.kwargs["audio_file"], "/tmp/audio.mp3"
+        )
+
+    def test_get_video_materials_hifly_tts_drive_uses_tts_generator(self):
+        params = VideoParams(
+            video_subject="test",
+            video_source="hifly",
+            digital_human_drive="tts",
+            digital_human_avatar="av_1",
+            digital_human_voice="voice_1",
+        )
+        with (
+            # hifly_api_key 为纯用户级配置：测试环境无用户快照，补一个测试 key
+            # 并 mock 积分预检与生成，避免真实网络调用
+            patch.object(tm.hifly, "get_api_key", return_value="test-hifly-key"),
+            patch.object(tm.hifly, "test_connection", return_value=100),
+            patch.object(
+                tm.hifly,
+                "generate_digital_human_video_tts",
+                return_value="/tmp/dh.mp4",
+            ) as tts_generator,
+            patch.object(tm.sm.state, "update_task"),
+        ):
+            result = tm.get_video_materials(
+                "task-1", params, "", 0, audio_file=""
+            )
+        self.assertEqual(result, ["/tmp/dh.mp4"])
+        tts_generator.assert_called_once()
+        self.assertNotIn("audio_file", tts_generator.call_args.kwargs)
+
+    def test_generate_final_videos_hifly_raw_output_copies_video(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = os.path.join(tmp, "digital-human-1.mp4")
+            with open(source, "wb") as f:
+                f.write(b"dh-video")
+            params = VideoParams(
+                video_subject="test",
+                video_source="hifly",
+                digital_human_raw_output=True,
+                video_count=3,  # 数字人模式必须强制为 1 条
+            )
+            with (
+                patch.object(tm.utils, "task_dir", return_value=tmp),
+                patch.object(tm.video, "pad_to_aspect") as pad,
+                patch.object(tm.video, "generate_video") as generate,
+                patch.object(tm.sm.state, "update_task"),
+            ):
+                final_paths, _, _ = tm.generate_final_videos(
+                    task_id="raw-task",
+                    params=params,
+                    downloaded_videos=[source],
+                    audio_file="audio.mp3",
+                    subtitle_path="",
+                    audio_duration=10,
+                )
+            self.assertEqual(len(final_paths), 1)
+            self.assertTrue(os.path.isfile(final_paths[0]))
+            pad.assert_not_called()
+            generate.assert_not_called()
+
+    def test_generate_final_videos_hifly_pads_and_generates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = os.path.join(tmp, "digital-human-1.mp4")
+            with open(source, "wb") as f:
+                f.write(b"dh-video")
+            params = VideoParams(
+                video_subject="test",
+                video_source="hifly",
+                digital_human_raw_output=False,
+                video_aspect="9:16",
+            )
+            with (
+                patch.object(tm.utils, "task_dir", return_value=tmp),
+                patch.object(tm.video, "pad_to_aspect") as pad,
+                patch.object(tm.video, "generate_video") as generate,
+                patch.object(tm.sm.state, "update_task"),
+            ):
+                final_paths, _, _ = tm.generate_final_videos(
+                    task_id="pad-task",
+                    params=params,
+                    downloaded_videos=[source],
+                    audio_file="audio.mp3",
+                    subtitle_path="",
+                    audio_duration=10,
+                )
+            pad.assert_called_once()
+            generate.assert_called_once()
+            self.assertEqual(len(final_paths), 1)
+
+    def test_run_pipeline_hifly_tts_drive_skips_tts_and_extracts_audio(self):
+        """文本驱动：跳过本地 TTS 与本地字幕，素材后提取音频供混音。"""
+        params = VideoParams(
+            video_subject="test",
+            video_script="文案内容",
+            video_source="hifly",
+            digital_human_drive="tts",
+            digital_human_avatar="av_1",
+            digital_human_voice="voice_1",
+            digital_human_subtitle_show=True,
+        )
+        with (
+            patch.object(tm.sm.state, "update_task"),
+            patch.object(
+                tm, "get_video_materials", return_value=["/tmp/dh.mp4"]
+            ),
+            patch.object(tm.hifly, "extract_audio", return_value="/tmp/audio.mp3") as extract,
+            patch.object(tm.voice, "get_audio_duration", return_value=30),
+            patch.object(
+                tm,
+                "generate_final_videos",
+                return_value=(["f.mp4"], ["c.mp4"], []),
+            ) as gen_final,
+            patch.object(tm.voice, "tts") as local_tts,
+            patch.object(tm, "generate_subtitle") as gen_subtitle,
+        ):
+            result = tm.start("tts-task", params, stop_at="video")
+
+        local_tts.assert_not_called()
+        gen_subtitle.assert_not_called()
+        extract.assert_called_once()
+        gen_final.assert_called_once()
+        self.assertEqual(result["videos"], ["f.mp4"])
+
+    def test_run_pipeline_hifly_tts_drive_transcribes_subtitle_when_builtin_hidden(self):
+        """关闭内置字幕时，素材阶段后使用 whisper 转写本地字幕。"""
+        params = VideoParams(
+            video_subject="test",
+            video_script="文案内容",
+            video_source="hifly",
+            digital_human_drive="tts",
+            digital_human_avatar="av_1",
+            digital_human_voice="voice_1",
+            digital_human_subtitle_show=False,
+            subtitle_enabled=True,
+        )
+        with (
+            patch.object(tm.sm.state, "update_task"),
+            patch.object(
+                tm, "get_video_materials", return_value=["/tmp/dh.mp4"]
+            ),
+            patch.object(tm.hifly, "extract_audio", return_value="/tmp/audio.mp3"),
+            patch.object(tm.voice, "get_audio_duration", return_value=30),
+            patch.object(
+                tm,
+                "generate_final_videos",
+                return_value=(["f.mp4"], ["c.mp4"], []),
+            ),
+            patch.object(tm.voice, "tts"),
+            patch.object(
+                tm,
+                "generate_subtitle",
+                return_value="/tmp/subtitle.srt",
+            ) as gen_subtitle,
+        ):
+            tm.start("tts-sub-task", params, stop_at="video")
+
+        gen_subtitle.assert_called_once()
+        # 关闭内置字幕时，sub_maker 为 None（走 whisper），音频为任务目录中
+        # 从数字人视频提取的 audio.mp3。
+        self.assertIsNone(gen_subtitle.call_args.args[3])
+        self.assertTrue(
+            gen_subtitle.call_args.args[4].endswith(
+                os.path.join("tts-sub-task", "audio.mp3")
+            )
+        )
+
+    def test_run_pipeline_hifly_tts_drive_rejects_audio_stage(self):
+        """文本驱动模式下单独生成音频是无效阶段，应在 preflight 拦截。"""
+        params = VideoParams(
+            video_subject="test",
+            video_script="文案",
+            video_source="hifly",
+            digital_human_drive="tts",
+            digital_human_avatar="av_1",
+            digital_human_voice="v_1",
+        )
+        with patch.object(tm.sm.state, "update_task"):
+            result = tm.start("tts-task", params, stop_at="audio")
+        self.assertEqual(result["state"], tm.const.TASK_STATE_FAILED)
+        self.assertEqual(result["failed_stage"], "preflight")
+        self.assertIn("音频", result["error"])
+
+    def test_run_pipeline_hifly_tts_drive_rejects_subtitle_stage(self):
+        """内置字幕关闭时，本地字幕只能在数字人视频生成后转写。"""
+        params = VideoParams(
+            video_subject="test",
+            video_script="文案",
+            video_source="hifly",
+            digital_human_drive="tts",
+            digital_human_avatar="av_1",
+            digital_human_voice="v_1",
+            digital_human_subtitle_show=False,
+        )
+        with patch.object(tm.sm.state, "update_task"):
+            result = tm.start("tts-task", params, stop_at="subtitle")
+        self.assertEqual(result["state"], tm.const.TASK_STATE_FAILED)
+        self.assertEqual(result["failed_stage"], "preflight")
+        self.assertIn("字幕", result["error"])
 
 if __name__ == "__main__":
     unittest.main()

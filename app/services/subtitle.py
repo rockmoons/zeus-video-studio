@@ -1,6 +1,7 @@
 import json
 import os.path
 import re
+import threading
 from timeit import default_timer as timer
 
 try:
@@ -16,13 +17,17 @@ model_size = config.whisper.get("model_size", "large-v3")
 device = config.whisper.get("device", "cpu")
 compute_type = config.whisper.get("compute_type", "int8")
 model = None
+# 模型懒加载加锁：并发任务同时触发加载会双份占用内存（medium 约 1.5GB）。
+_model_lock = threading.Lock()
 
 
-def create(audio_file, subtitle_file: str = ""):
+def _load_model() -> bool:
+    """加载（或复用）Whisper 模型。失败返回 False，不抛出异常。
+
+    字幕生成与抖音文案提取共用同一份模型实例与懒加载锁，避免并发时
+    双份占用内存。
+    """
     global model
-    if WhisperModel is None:
-        logger.warning("faster_whisper not available, skipping whisper subtitle generation")
-        return ""
     if not model:
         model_path = f"{utils.root_dir()}/models/whisper-{model_size}"
         model_bin_file = f"{model_path}/model.bin"
@@ -33,9 +38,13 @@ def create(audio_file, subtitle_file: str = ""):
             f"loading model: {model_path}, device: {device}, compute_type: {compute_type}"
         )
         try:
-            model = WhisperModel(
-                model_size_or_path=model_path, device=device, compute_type=compute_type
-            )
+            with _model_lock:
+                if model is None:
+                    model = WhisperModel(
+                        model_size_or_path=model_path,
+                        device=device,
+                        compute_type=compute_type,
+                    )
         except Exception as e:
             logger.error(
                 f"failed to load model: {e} \n\n"
@@ -45,23 +54,43 @@ def create(audio_file, subtitle_file: str = ""):
                 f"see [README.md FAQ](https://github.com/harry0703/MoneyPrinterTurbo) for more details.\n"
                 f"********************************************\n\n"
             )
-            return None
+            return False
+    return True
+
+
+def create(audio_file, subtitle_file: str = ""):
+    if WhisperModel is None:
+        logger.warning("faster_whisper not available, skipping whisper subtitle generation")
+        return False
+    if not _load_model():
+        return False
 
     logger.info(f"start, output file: {subtitle_file}")
     if not subtitle_file:
         subtitle_file = f"{audio_file}.srt"
 
-    segments, info = model.transcribe(
-        audio_file,
-        beam_size=5,
-        word_timestamps=True,
-        vad_filter=True,
-        vad_parameters=dict(min_silence_duration_ms=500),
-    )
+    try:
+        segments, info = model.transcribe(
+            audio_file,
+            beam_size=5,
+            word_timestamps=True,
+            vad_filter=True,
+            vad_parameters=dict(min_silence_duration_ms=500),
+        )
+    except Exception as e:
+        # 转写是可选装饰：空音频、解码失败等运行期异常不应让已成片的任务
+        # 整条失败，按"模型不可用"同等级别降级为无字幕。
+        logger.error(f"whisper transcription failed: {e}")
+        return False
 
-    logger.info(
-        f"detected language: '{info.language}', probability: {info.language_probability:.2f}"
-    )
+    try:
+        logger.info(
+            f"detected language: '{info.language}', "
+            f"probability: {info.language_probability:.2f}"
+        )
+    except Exception:
+        # info 个别字段缺失不应中断转写。
+        logger.warning("whisper did not return language info")
 
     start = timer()
     subtitles = []
@@ -78,46 +107,56 @@ def create(audio_file, subtitle_file: str = ""):
             {"msg": seg_text, "start_time": seg_start, "end_time": seg_end}
         )
 
-    for segment in segments:
-        words_idx = 0
-        words_len = len(segment.words)
+    try:
+        for segment in segments:
+            words_idx = 0
+            words_len = len(segment.words)
 
-        seg_start = 0
-        seg_end = 0
-        seg_text = ""
+            seg_start = 0
+            seg_end = 0
+            seg_text = ""
 
-        if segment.words:
-            is_segmented = False
-            for word in segment.words:
-                if not is_segmented:
-                    seg_start = word.start
-                    is_segmented = True
+            if segment.words:
+                is_segmented = False
+                for word in segment.words:
+                    if not is_segmented:
+                        seg_start = word.start
+                        is_segmented = True
 
-                seg_end = word.end
-                # If it contains punctuation, then break the sentence.
-                seg_text += word.word
-
-                if utils.str_contains_punctuation(word.word):
-                    # remove last char
-                    seg_text = seg_text[:-1]
-                    if not seg_text:
-                        continue
-
-                    recognized(seg_text, seg_start, seg_end)
-
-                    is_segmented = False
-                    seg_text = ""
-
-                if words_idx == 0 and segment.start < word.start:
-                    seg_start = word.start
-                if words_idx == (words_len - 1) and segment.end > word.end:
                     seg_end = word.end
-                words_idx += 1
+                    # If it contains punctuation, then break the sentence.
+                    seg_text += word.word
 
-        if not seg_text:
-            continue
+                    if utils.str_contains_punctuation(word.word):
+                        # remove last char
+                        seg_text = seg_text[:-1]
+                        if not seg_text:
+                            continue
 
-        recognized(seg_text, seg_start, seg_end)
+                        recognized(seg_text, seg_start, seg_end)
+
+                        is_segmented = False
+                        seg_text = ""
+
+                    if words_idx == 0 and segment.start < word.start:
+                        seg_start = word.start
+                    if words_idx == (words_len - 1) and segment.end > word.end:
+                        seg_end = word.end
+                    words_idx += 1
+
+            if not seg_text:
+                continue
+
+            recognized(seg_text, seg_start, seg_end)
+    except Exception as e:
+        # segments 是惰性生成器，解码异常在迭代时才抛出。
+        logger.error(f"whisper transcription failed while decoding segments: {e}")
+        return False
+
+    if not subtitles:
+        # 空转写会产出"成功但全空"的伪字幕，直接按失败处理。
+        logger.warning("whisper produced no subtitles, skip subtitle generation")
+        return False
 
     end = timer()
 
@@ -140,6 +179,54 @@ def create(audio_file, subtitle_file: str = ""):
     with open(subtitle_file, "w", encoding="utf-8") as f:
         f.write(sub)
     logger.info(f"subtitle file created: {subtitle_file}")
+    return True
+
+
+def transcribe_text(audio_file: str, on_progress=None) -> str:
+    """转写音频为纯文本（抖音文案提取等场景用）。
+
+    复用字幕转写的模型实例与惰性生成器防护：模型不可用、转写失败或
+    空转写都返回空字符串，调用方按"提取失败"处理。
+
+    ``on_progress`` 可选回调（0-100 浮点），按已转写音频的时间占比估算
+    进度，供前端展示"语音识别中"的真实进度。
+    """
+    if WhisperModel is None or not _load_model():
+        return ""
+
+    try:
+        segments, info = model.transcribe(
+            audio_file,
+            beam_size=5,
+            vad_filter=True,
+            vad_parameters=dict(min_silence_duration_ms=500),
+        )
+    except Exception as e:
+        logger.error(f"whisper transcription failed: {e}")
+        return ""
+
+    try:
+        duration = float(getattr(info, "duration", 0) or 0)
+    except (TypeError, ValueError):
+        duration = 0
+
+    text_parts = []
+    try:
+        for segment in segments:
+            text = (segment.text or "").strip()
+            if text:
+                text_parts.append(text)
+            if on_progress and duration > 0:
+                try:
+                    end = float(getattr(segment, "end", 0) or 0)
+                    on_progress(min(end / duration * 100, 99.0))
+                except (TypeError, ValueError):
+                    pass
+    except Exception as e:
+        # segments 是惰性生成器，解码异常在迭代时才抛出。
+        logger.error(f"whisper transcription failed while decoding segments: {e}")
+        return ""
+    return "\n".join(text_parts)
 
 
 def file_to_subtitles(filename):

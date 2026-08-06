@@ -129,7 +129,7 @@ def _bgm_type(value: str) -> str:
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Generate MoneyPrinterTurbo videos without the WebUI.\n\n"
+            "Generate Zeus videos without the WebUI.\n\n"
             "Provider settings and credentials are read from config.toml.\n"
             "Default full-video generation requires a configured LLM and Pexels API key.\n"
             "The default Edge TTS voice requires no API key."
@@ -212,8 +212,12 @@ Output and exit status:
     material_group.add_argument(
         "--video-source",
         default="pexels",
-        choices=["pexels", "pixabay", "coverr", "local"],
-        help="video material provider; online providers require matching API keys in config.toml",
+        choices=["pexels", "pixabay", "coverr", "local", "hifly"],
+        help=(
+            "video material provider; online providers require matching API keys "
+            "in config.toml, and hifly generates a digital human video from the "
+            "narration audio via the hifly API"
+        ),
     )
     material_group.add_argument(
         "--video-materials",
@@ -223,6 +227,56 @@ Output and exit status:
             "comma-separated local image/video paths for --video-source local; relative "
             "paths use the current working directory, then storage/local_videos as a "
             "compatibility fallback; absolute paths are accepted"
+        ),
+    )
+    material_group.add_argument(
+        "--hifly-avatar",
+        default="",
+        help="digital human avatar id for --video-source hifly (required); list public avatars with the WebUI or the hifly avatar/list API",
+    )
+    material_group.add_argument(
+        "--hifly-title",
+        default="",
+        help="hifly work title, up to 20 characters (default: video subject)",
+    )
+    material_group.add_argument(
+        "--hifly-aigc-flag",
+        type=int,
+        default=0,
+        choices=[0, 1, 2],
+        help="hifly AIGC watermark: 0 follow account settings, 1 enable, 2 disable",
+    )
+    material_group.add_argument(
+        "--hifly-raw-output",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "use the digital human video as-is without subtitles or background "
+            "music (default: overlay subtitles and mix BGM)"
+        ),
+    )
+    material_group.add_argument(
+        "--hifly-drive",
+        choices=["audio", "tts"],
+        default=None,
+        help=(
+            "digital human drive mode: audio uses the project TTS audio "
+            "(create_by_audio); tts uses a hifly voice driven by the script "
+            "(create_by_tts, default: audio)"
+        ),
+    )
+    material_group.add_argument(
+        "--hifly-voice",
+        default="",
+        help="hifly voice id for --hifly-drive tts (required); list voices with the WebUI or the hifly voice/list API",
+    )
+    material_group.add_argument(
+        "--hifly-subtitle-show",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "use hifly built-in subtitles in tts drive mode (default: enabled); "
+            "disable to transcribe subtitles locally with whisper"
         ),
     )
     material_group.add_argument(
@@ -362,6 +416,15 @@ Output and exit status:
         ),
     )
     subtitle_group.add_argument(
+        "--subtitle-renderer",
+        choices=["moviepy", "vox"],
+        default=None,
+        help=(
+            "subtitle renderer style: moviepy classic text, or vox paper style "
+            "with dark edge and soft shadow (default: moviepy)"
+        ),
+    )
+    subtitle_group.add_argument(
         "--font-name",
         default=None,
         help=(
@@ -467,6 +530,18 @@ Output and exit status:
     if args.video_source != "local" and has_video_materials:
         parser.error("--video-materials can only be used with --video-source local")
 
+    if args.video_source == "hifly" and not (args.hifly_avatar or "").strip():
+        parser.error("--hifly-avatar is required with --video-source hifly")
+
+    if args.video_source == "hifly" and args.hifly_drive == "tts":
+        if not (args.hifly_voice or "").strip():
+            parser.error("--hifly-voice is required with --hifly-drive tts")
+        if args.stop_at in {"audio", "subtitle"}:
+            parser.error(
+                "--stop-at audio/subtitle is not supported with --hifly-drive tts "
+                "(the audio and subtitles come with the generated video)"
+            )
+
     if args.bgm_file:
         if args.bgm_type in (None, "custom"):
             args.bgm_type = "custom"
@@ -530,6 +605,20 @@ def build_video_params(args: argparse.Namespace) -> VideoParams:
         "subtitle_enabled": args.subtitle_enabled,
     }
 
+    if args.video_source == "hifly":
+        params_kwargs.update(
+            {
+                "digital_human_avatar": (args.hifly_avatar or "").strip(),
+                "digital_human_title": (args.hifly_title or "").strip(),
+                "digital_human_aigc_flag": args.hifly_aigc_flag,
+                "digital_human_raw_output": args.hifly_raw_output,
+                "digital_human_drive": args.hifly_drive or "audio",
+                "digital_human_voice": (args.hifly_voice or "").strip(),
+            }
+        )
+        if args.hifly_subtitle_show is not None:
+            params_kwargs["digital_human_subtitle_show"] = args.hifly_subtitle_show
+
     optional_arg_names = [
         "video_language",
         "paragraph_number",
@@ -550,6 +639,7 @@ def build_video_params(args: argparse.Namespace) -> VideoParams:
         "font_name",
         "subtitle_position",
         "custom_position",
+        "subtitle_renderer",
         "text_fore_color",
         "font_size",
         "stroke_color",

@@ -1,6 +1,6 @@
-# MoneyPrinterTurbo Test Directory
+# Zeus Test Directory
 
-This directory contains unit tests for the **MoneyPrinterTurbo** project.
+This directory contains unit tests for the **Zeus** project.
 
 ## Directory Structure
 

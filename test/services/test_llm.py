@@ -116,32 +116,6 @@ class TestScriptPromptOptions(unittest.TestCase):
         self.assertIn("- number of paragraphs: 2", captured["prompt"])
         self.assertIn("开头更有悬念", captured["prompt"])
 
-    def test_generate_script_reuses_submitted_config_snapshot(self):
-        """WebUI 后台任务结束后应用新配置，不能改变正在重试的模型请求。"""
-        captured = {}
-        app_config = {
-            "llm_provider": "openai",
-            "openai_api_key": "snapshot-key",
-            "openai_model_name": "snapshot-model",
-        }
-
-        def fake_generate_response(prompt, app_config=None):
-            captured["prompt"] = prompt
-            captured["app_config"] = app_config
-            return "Snapshot response"
-
-        with patch.object(
-            llm, "_generate_response", side_effect=fake_generate_response
-        ):
-            result = llm.generate_script(
-                video_subject="Snapshot test",
-                app_config=app_config,
-            )
-
-        self.assertEqual(result, "Snapshot response")
-        self.assertIs(captured["app_config"], app_config)
-        self.assertEqual(captured["app_config"]["openai_api_key"], "snapshot-key")
-
     def test_generate_terms_can_request_script_ordered_keywords(self):
         """
         按文案顺序匹配素材依赖 LLM 返回有序关键词。这里不调用真实模型，
@@ -1499,9 +1473,13 @@ class TestSocialMetadata(unittest.TestCase):
         self.assertNotIn("y" * (llm.MAX_SOCIAL_SCRIPT_LENGTH + 1), prompt)
 
     def test_social_metadata_endpoint_response_shape(self):
+        import os
+        import tempfile
+
         from fastapi.testclient import TestClient
 
         from app.asgi import app
+        from app.services import auth, database
 
         request_body = {
             "video_subject": "Tokyo coffee shops",
@@ -1515,11 +1493,25 @@ class TestSocialMetadata(unittest.TestCase):
             '"hashtags":["#Tokyo","#Coffee","#Shorts"]}'
         )
 
-        with patch.object(llm, "_generate_response", return_value=llm_response):
-            response = TestClient(app).post(
-                "/api/v1/social-metadata",
-                json=request_body,
-            )
+        # 接口已启用鉴权：注册临时用户获取 Bearer Token（使用临时 SQLite）。
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(database, "_DB_PATH", os.path.join(tmp, "test-llm.db")):
+                database.init_db()
+                database.set_setting("open_registration", "1")  # 测试需走注册接口
+                with TestClient(app) as client:
+                    registered = client.post(
+                        "/api/v1/auth/register",
+                        json={"username": "llm_user", "password": "password1"},
+                    )
+                    token = registered.json()["data"]["token"]
+                    with patch.object(
+                        llm, "_generate_response", return_value=llm_response
+                    ):
+                        response = client.post(
+                            "/api/v1/social-metadata",
+                            headers={"Authorization": f"Bearer {token}"},
+                            json=request_body,
+                        )
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(

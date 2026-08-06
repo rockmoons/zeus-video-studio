@@ -178,6 +178,28 @@ def get_ffmpeg_binary() -> str:
     return "ffmpeg"
 
 
+def get_ffprobe_binary() -> str:
+    """
+    解析当前进程应该使用的 FFprobe 可执行文件。
+
+    探测媒体信息（时长/流）需要 FFprobe 而不是 FFmpeg；ffprobe 通常与
+    ffmpeg 同目录发布（Windows 便携包、WinGet 安装包等）。这里复用
+    ffmpeg 的解析优先级，并回退到系统 PATH 中的 ffprobe。
+    """
+    ffmpeg = get_ffmpeg_binary()
+    if ffmpeg and ffmpeg != "ffmpeg":
+        exe_suffix = ".exe" if os.name == "nt" else ""
+        candidate = os.path.join(os.path.dirname(ffmpeg), "ffprobe" + exe_suffix)
+        if os.path.exists(candidate):
+            return candidate
+
+    system_ffprobe = shutil.which("ffprobe")
+    if system_ffprobe:
+        return system_ffprobe
+
+    return "ffprobe"
+
+
 def run_in_background(func, *args, **kwargs):
     def run():
         try:
@@ -362,3 +384,65 @@ def load_locales(i18n_dir):
 
 def parse_extension(filename):
     return Path(filename).suffix.lower().lstrip('.')
+
+
+def generate_video_cover(video_path: str, cover_path: str, max_seconds: float = 3.0) -> bool:
+    """
+    用 FFmpeg 从视频中抽一帧生成封面图（约 1 秒处，失败时回退第 0 帧）。
+
+    参数：
+        video_path: 源视频绝对路径
+        cover_path: 封面图输出路径（.jpg）
+        max_seconds: 尝试抽取的时间点（秒）
+
+    返回：
+        bool：是否成功生成封面
+    """
+    if not video_path or not os.path.exists(video_path):
+        logger.warning(f"skip cover generation: video not found, {video_path}")
+        return False
+
+    try:
+        import subprocess
+
+        ffmpeg = get_ffmpeg_binary()
+        # 先尝试抽 max_seconds 处的帧（更接近画面内容），失败再退第 0 帧
+        for seek in (max_seconds, 0.0):
+            try:
+                subprocess.run(
+                    [
+                        ffmpeg, "-y",
+                        "-ss", str(seek),
+                        "-i", video_path,
+                        "-frames:v", "1",
+                        "-vf", "scale=640:-2",
+                        "-q:v", "3",
+                        cover_path,
+                    ],
+                    capture_output=True,
+                    timeout=30,
+                    check=True,
+                )
+                if os.path.exists(cover_path) and os.path.getsize(cover_path) > 0:
+                    logger.debug(f"cover generated: {cover_path} (seek={seek}s)")
+                    return True
+            except subprocess.TimeoutExpired:
+                logger.warning(
+                    f"cover generation timed out for {video_path}, "
+                    f"fallback seek={seek}s"
+                )
+            except Exception as exc:
+                logger.warning(
+                    f"cover generation failed for {video_path}, seek={seek}s: "
+                    f"{str(exc)}"
+                )
+    except Exception as exc:
+        logger.warning(f"cover generation error for {video_path}: {str(exc)}")
+
+    # 清理可能的残缺产物
+    try:
+        if os.path.exists(cover_path):
+            os.remove(cover_path)
+    except OSError:
+        pass
+    return False

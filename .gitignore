@@ -35,6 +35,9 @@ debug_*.py
 test_*.py
 !test/services/test_*.py
 !test/test_*.py
+!e2e/test_e2e.py
+# 运行日志（api-formal.log / api-formal.err.log 等根目录痕迹）
+api-*.log
 streamlit.log
 .coverage
 coverage.xml
@@ -42,3 +45,13 @@ htmlcov/
 .codegraph
 /docs/superpowers
 .understand-anything
+
+# 测试截图（可能包含登录二维码等敏感画面）
+gui-test-screenshots/
+e2e/__pycache__/
+
+# 发布引擎运行时登录凭证（真实平台 cookie，严禁提交）
+social-auto-upload/cookies/
+social-auto-upload/uploader/*_uploader/accounts.ini
+frontend/dist/
+frontend/vite-formal*.log

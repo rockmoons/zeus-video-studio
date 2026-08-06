@@ -20,7 +20,7 @@ from loguru import logger
 from streamlit_tour import Tour
 
 # WebUI 作为独立入口运行时，需要让项目根目录优先于第三方依赖，
-# 避免依赖中的同名 app 包遮蔽 MoneyPrinterTurbo 自己的 app 包。
+# 避免依赖中的同名 app 包遮蔽 Zeus 自己的 app 包。
 root_dir = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 if root_dir in sys.path:
     sys.path.remove(root_dir)
@@ -44,21 +44,28 @@ from app.models.schema import (
 from app.services import bgm as bgm_service
 from app.services import cache_manager, llm, video, voice, webui_task
 from app.services import elevenlabs_music as elevenlabs_music_service
+from app.services import hifly as hifly_service
 from app.services import sonilo as sonilo_service
 from app.services import state as sm
 from app.services import task as tm
 from app.services import version_checker
+from app.services import auth as auth_service
+from app.services import database as db
 from app.utils.logging_utils import configure_terminal_logger
 from app.utils import utils
 
+# 多用户体系：初始化 SQLite 并引导首个管理员账号（幂等）。
+db.init_db()
+auth_service.ensure_admin_bootstrap()
+
 st.set_page_config(
-    page_title="MoneyPrinterTurbo",
+    page_title="Zeus",
     page_icon="🤖",
     layout="wide",
     initial_sidebar_state="auto",
     menu_items={
         "Report a bug": "https://github.com/harry0703/MoneyPrinterTurbo/issues",
-        "About": "# MoneyPrinterTurbo\nSimply provide a topic or keyword for a video, and it will "
+        "About": "# Zeus\nSimply provide a topic or keyword for a video, and it will "
         "automatically generate the video copy, video materials, video subtitles, "
         "and video background music before synthesizing a high-definition short "
         "video.\n\nhttps://github.com/harry0703/MoneyPrinterTurbo",
@@ -67,7 +74,7 @@ st.set_page_config(
 
 
 # Streamlit 1.59 会在页面右上角默认展示 Deploy、skills nudge 等平台入口。
-# MoneyPrinterTurbo 是面向终端用户的本地工具，这些入口会造成顶部大块空白，
+# Zeus 是面向终端用户的本地工具，这些入口会造成顶部大块空白，
 # 也会让新用户误以为需要安装额外组件。这里统一隐藏 Streamlit 平台工具栏，
 # 并压缩主容器顶部留白，只保留项目自己的标题、语言选择和业务设置区域。
 style_file = Path(__file__).with_name("styles.css")
@@ -120,75 +127,11 @@ _FINAL_VIDEO_PATTERN = re.compile(
     r"^final-(?P<index>\d+)\.(?P<extension>mp4|mov|mkv|webm)$",
     re.IGNORECASE,
 )
-_DOWNLOAD_FILENAME_INVALID_PATTERN = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
-_RUNTIME_CONFIG_SECTIONS = {
-    "app": config.app,
-    "azure": config.azure,
-    "chatterbox": config.chatterbox,
-    "elevenlabs": config.elevenlabs,
-    "siliconflow": config.siliconflow,
-    "ui": config.ui,
-}
 
 
 # -----------------------------------------------------------------------------
 # 启动配置、会话状态与本地化
 # -----------------------------------------------------------------------------
-
-
-def _set_runtime_config(section_name, key, value):
-    """
-    更新 WebUI 配置，但不等待正在生成视频的后台任务。
-
-    后台任务结束前，配置层只保留同一配置项的最新值；任务释放配置锁时会自动
-    应用并保存。页面控件值仍由 Streamlit session_state 维护，因此暂存期间的
-    rerun 不会把用户刚输入的内容重置为旧配置。
-    """
-    config_section = _RUNTIME_CONFIG_SECTIONS[section_name]
-    updated = config.update_config_nonblocking(config_section, key, value)
-    if not updated:
-        logger.debug(f"deferred WebUI config update: section={section_name}, key={key}")
-    return updated
-
-
-def _delete_runtime_config(section_name, key):
-    """删除 WebUI 配置项；后台任务占用配置时延后执行。"""
-    config_section = _RUNTIME_CONFIG_SECTIONS[section_name]
-    deleted = config.delete_config_nonblocking(config_section, key)
-    if not deleted:
-        logger.debug(f"deferred WebUI config delete: section={section_name}, key={key}")
-    return deleted
-
-
-def _save_runtime_config():
-    """请求保存 WebUI 配置；后台任务占用配置时立即返回。"""
-    saved = config.try_save_config()
-    if not saved:
-        logger.debug("deferred WebUI config save until active task completes")
-    return saved
-
-
-def _run_llm_read_operation(operation_name, operation):
-    """
-    使用稳定的当前 LLM 配置执行只读请求，并避免等待视频生成任务。
-
-    能立即取得配置锁时继续沿用原来的互斥保护；锁已被后台视频任务持有时，
-    全局配置在任务结束前不会发生变化，因此可以安全复制当前配置，并叠加页面
-    尚未落盘的 Provider、模型和密钥。这样新文案使用界面中的最新选择，同时
-    不会改变正在生成的视频任务。
-    """
-    with config.try_runtime_config_lock() as lock_acquired:
-        # 配置层在复制全局值和叠加待更新值期间持有队列锁，因此快照只能看到
-        # 更新前或更新后的完整状态，不会混用两组 Provider 参数。
-        app_config_snapshot = config.snapshot_config_with_pending(config.app)
-        if lock_acquired:
-            return operation(app_config_snapshot)
-
-    logger.info(
-        f"run read-only LLM operation with active task configuration: "
-        f"operation={operation_name}"
-    )
-    return operation(app_config_snapshot)
 
 
 def _parse_chatterbox_voices(voices):
@@ -205,44 +148,28 @@ def _sync_chatterbox_config_from_session_state():
     # “试听语音合成”按钮之后。如果试听时只读取 config.chatterbox，可能拿不到
     # 用户刚在输入框里填入的 base_url/model/voices。先从 session_state 同步一次，
     # 可以保证按钮逻辑和输入框显示逻辑使用同一份最新配置。
-    _set_runtime_config(
-        "chatterbox",
-        "base_url",
-        (
-            st.session_state.get(
-                "chatterbox_base_url_input",
-                config.chatterbox.get("base_url") or DEFAULT_CHATTERBOX_BASE_URL,
-            )
-            or ""
-        ).strip(),
-    )
-    _set_runtime_config(
-        "chatterbox",
-        "api_key",
+    config.chatterbox["base_url"] = (
         st.session_state.get(
-            "chatterbox_api_key_input", config.chatterbox.get("api_key", "")
-        ),
+            "chatterbox_base_url_input",
+            config.chatterbox.get("base_url") or DEFAULT_CHATTERBOX_BASE_URL,
+        )
+        or ""
+    ).strip()
+    config.chatterbox["api_key"] = st.session_state.get(
+        "chatterbox_api_key_input", config.chatterbox.get("api_key", "")
     )
-    _set_runtime_config(
-        "chatterbox",
-        "model_id",
-        (
-            st.session_state.get(
-                "chatterbox_model_input",
-                config.chatterbox.get("model_id") or DEFAULT_CHATTERBOX_MODEL,
-            )
-            or DEFAULT_CHATTERBOX_MODEL
-        ).strip(),
-    )
-    _set_runtime_config(
-        "chatterbox",
-        "voices",
-        _parse_chatterbox_voices(
-            st.session_state.get(
-                "chatterbox_voices_input",
-                config.chatterbox.get("voices") or DEFAULT_CHATTERBOX_VOICES,
-            )
-        ),
+    config.chatterbox["model_id"] = (
+        st.session_state.get(
+            "chatterbox_model_input",
+            config.chatterbox.get("model_id") or DEFAULT_CHATTERBOX_MODEL,
+        )
+        or DEFAULT_CHATTERBOX_MODEL
+    ).strip()
+    config.chatterbox["voices"] = _parse_chatterbox_voices(
+        st.session_state.get(
+            "chatterbox_voices_input",
+            config.chatterbox.get("voices") or DEFAULT_CHATTERBOX_VOICES,
+        )
     )
 
 
@@ -447,6 +374,23 @@ def _get_unmet_restore_upload_requirements(
 def _queue_task_restore(task_id):
     # 任务列表运行在 fragment 中，不能直接修改已经创建的主表单控件状态。
     # 这里只记录候选任务并触发整页 rerun，确认和参数恢复由主页面统一处理。
+    # 归属校验：非管理员只能恢复自己的任务。
+    current_user = st.session_state.get("current_user") or {}
+    is_admin = current_user.get("role") == "admin"
+    if not is_admin:
+        task_owner = None
+        try:
+            task = sm.state.get_task(task_id)
+            task_owner = (task or {}).get("user_id")
+        except Exception:
+            pass
+        if task_owner is None:
+            task_owner = webui_task.read_task_owner(task_id)
+        if task_owner != current_user.get("id"):
+            logger.warning(
+                f"refused to restore task owned by another user: {task_id}"
+            )
+            return
     st.session_state["task_restore_candidate_id"] = task_id
     st.session_state["task_manager_popover_nonce"] = (
         st.session_state.get("task_manager_popover_nonce", 0) + 1
@@ -575,6 +519,7 @@ def _scan_history_tasks(limit=30):
                 "mtime": mtime,
                 "task_path": task_path,
                 "video_file": video_file,
+                "user_id": webui_task.read_task_owner(name),
                 "source": "history",
             }
         )
@@ -583,10 +528,21 @@ def _scan_history_tasks(limit=30):
 
 
 def _collect_task_summaries(limit=20):
-    history_tasks = {task["task_id"]: task for task in _scan_history_tasks(limit=50)}
+    # 多用户：普通用户只看到自己的任务；管理员可见全部（含无主的平台任务）。
+    current_user = st.session_state.get("current_user") or {}
+    current_user_id = current_user.get("id")
+    is_admin = current_user.get("role") == "admin"
+
+    history_tasks = {
+        task["task_id"]: task
+        for task in _scan_history_tasks(limit=50)
+        if is_admin or task.get("user_id") == current_user_id
+    }
 
     try:
-        runtime_tasks, _ = sm.state.get_all_tasks(1, 50)
+        runtime_tasks, _ = sm.state.get_all_tasks(
+            1, 50, user_id=None if is_admin else current_user_id
+        )
     except Exception as e:
         logger.warning(f"failed to load runtime tasks: {e}")
         runtime_tasks = []
@@ -689,11 +645,21 @@ def _open_task_video(video_file):
 def _delete_task(task_id, task_path, task_state=None):
     # 页面展示的状态可能落后于后台任务。删除前同时检查传入状态、当前会话的
     # 活跃任务和最新状态，避免任务刚开始或已产出中间视频时被误删。
+    current_user = st.session_state.get("current_user") or {}
+    is_admin = current_user.get("role") == "admin"
     current_task = None
     try:
         current_task = sm.state.get_task(task_id)
     except Exception as e:
         logger.exception(f"failed to verify task state before deletion: {task_id}, {e}")
+        return False
+
+    # 归属校验：非管理员只能删除自己的任务；无主平台任务仅管理员可删。
+    task_owner = (current_task or {}).get("user_id")
+    if task_owner is None:
+        task_owner = webui_task.read_task_owner(task_id)
+    if not is_admin and task_owner != current_user.get("id"):
+        logger.warning(f"refused to delete task owned by another user: {task_id}")
         return False
 
     task_snapshot = dict(current_task or {})
@@ -742,17 +708,6 @@ def _task_manager_label(processing_count):
     if processing_count <= 0:
         return label
     return f"{label} · {processing_count}"
-
-
-def _build_video_download_name(subject, index, total):
-    """根据视频主题生成跨平台安全的下载文件名。"""
-    safe_subject = _DOWNLOAD_FILENAME_INVALID_PATTERN.sub(" ", str(subject or ""))
-    safe_subject = re.sub(r"\s+", " ", safe_subject).strip(" .")[:80].rstrip(" .")
-    if not safe_subject:
-        safe_subject = "video"
-
-    suffix = f"-{index}" if total > 1 else ""
-    return f"{safe_subject}{suffix}.mp4"
 
 
 def _render_task_table(filtered_tasks, key_prefix):
@@ -1069,6 +1024,47 @@ def _apply_pending_task_restore():
     st.session_state["rounded_subtitle_background_checkbox"] = bool(
         params.get("rounded_subtitle_background", False) and background_enabled
     )
+    _set_stable_widget_value(
+        "subtitle_renderer_select", params.get("subtitle_renderer") or "moviepy"
+    )
+
+    # hifly 数字人设置。只有历史任务本身是 hifly 模式时才恢复数字人控件，
+    # 避免给其它任务注入无意义的 session_state。
+    if video_source == "hifly":
+        _set_stable_widget_value(
+            "hifly_drive_select", params.get("digital_human_drive") or "audio"
+        )
+        _set_stable_widget_value(
+            "hifly_avatar_select", params.get("digital_human_avatar") or ""
+        )
+        if (params.get("digital_human_drive") or "audio") == "tts":
+            _set_stable_widget_value(
+                "hifly_voice_select", params.get("digital_human_voice") or ""
+            )
+            st.session_state["hifly_subtitle_show_checkbox"] = bool(
+                params.get("digital_human_subtitle_show", True)
+            )
+            st.session_state["hifly_subtitle_font_size_input"] = params.get(
+                "digital_human_subtitle_font_size", 100
+            )
+            st.session_state["hifly_subtitle_primary_color_input"] = params.get(
+                "digital_human_subtitle_primary_color", "#FFFFFF"
+            )
+            st.session_state["hifly_subtitle_outline_color_input"] = params.get(
+                "digital_human_subtitle_outline_color", "#000000"
+            )
+        st.session_state["hifly_title_input"] = (
+            params.get("digital_human_title") or ""
+        )
+        st.session_state["hifly_aigc_flag_select"] = params.get(
+            "digital_human_aigc_flag", 0
+        )
+        st.session_state["hifly_video_start_msec_input"] = params.get(
+            "digital_human_video_start_msec", 0
+        )
+        st.session_state["hifly_raw_output_checkbox"] = bool(
+            params.get("digital_human_raw_output", False)
+        )
 
     st.session_state.pop("local_video_materials_uploader", None)
     # 历史任务只保存素材路径，不能保证这些文件在当前环境仍然存在。
@@ -1149,12 +1145,12 @@ def _render_brand(available_update: str | None = None):
     st.markdown(
         f"""
         <h1 class="mpt-brand">
-            <span class="mpt-brand__name">MoneyPrinterTurbo</span>
+            <span class="mpt-brand__name">Zeus</span>
             <a class="mpt-brand__version"
                href="https://github.com/harry0703/MoneyPrinterTurbo"
                target="_blank"
                rel="noopener noreferrer"
-               aria-label="Open MoneyPrinterTurbo on GitHub"
+               aria-label="Open Zeus on GitHub"
                title="Open project on GitHub">v{html.escape(str(config.project_version))}</a>
             {update_link}
         </h1>
@@ -1186,7 +1182,9 @@ def _render_top_bar():
         )
 
     with brand_col:
-        update_snapshot = version_checker.poll_available_update(config.project_version)
+        update_snapshot = version_checker.poll_available_update(
+            config.project_version
+        )
         if update_snapshot.complete:
             _render_brand(update_snapshot.available_version)
         else:
@@ -1201,6 +1199,7 @@ def _render_top_bar():
             gap="small",
             width="stretch",
         ):
+            _render_user_bar(actions_col)
             _render_task_manager_entry()
 
             if st.button(
@@ -1238,8 +1237,8 @@ def _render_top_bar():
                     st.session_state["ui_language"] = selected_language_code
                     # 浏览器自动识别只影响当前会话；只有用户主动切换下拉框时才
                     # 写入 config.toml，后续新会话将优先使用该明确选择。
-                    _set_runtime_config("ui", "language", selected_language_code)
-                    _save_runtime_config()
+                    config.ui["language"] = selected_language_code
+                    config.save_config()
                     # 切换语言后强制刷新，避免 selectbox 继续展示旧语言文案。
                     st.rerun()
 
@@ -1462,34 +1461,7 @@ def _render_generation_task_snapshot(task_id, task):
     try:
         player_cols = st.columns(len(video_files) * 2 + 1)
         for i, url in enumerate(video_files):
-            with player_cols[i * 2 + 1]:
-                st.video(url)
-                if not os.path.isfile(url):
-                    logger.warning(
-                        f"generated video is unavailable for download: "
-                        f"task_id={task_id}, video_file={url}"
-                    )
-                    continue
-
-                download_label = tr("Download Video")
-                if len(video_files) > 1:
-                    download_label = f"{download_label} {i + 1}"
-                download_name = _build_video_download_name(
-                    task.get("video_subject"),
-                    i + 1,
-                    len(video_files),
-                )
-                with open(url, "rb") as video_file:
-                    st.download_button(
-                        download_label,
-                        data=video_file,
-                        file_name=download_name,
-                        mime=mimetypes.guess_type(url)[0] or "video/mp4",
-                        key=f"download_generated_video_{task_id}_{i}",
-                        icon=":material/download:",
-                        on_click="ignore",
-                        use_container_width=True,
-                    )
+            player_cols[i * 2 + 1].video(url)
     except Exception as exc:
         logger.exception(
             f"failed to render generated video preview: task_id={task_id}, "
@@ -1703,7 +1675,7 @@ def reset_subtitle_settings():
         "subtitle_background_color",
         "rounded_subtitle_background",
     ):
-        _set_runtime_config("ui", key, defaults[key])
+        config.ui[key] = defaults[key]
 
 
 @st.dialog(tr("Final Prompt Preview"), width="large")
@@ -1782,11 +1754,7 @@ def _get_material_api_keys(config_key):
 def _save_material_api_keys(config_key, value):
     """保存逗号分隔的素材 API Key，并允许用户显式清空旧配置。"""
     normalized_value = value.replace(" ", "")
-    _set_runtime_config(
-        "app",
-        config_key,
-        normalized_value.split(",") if normalized_value else [],
-    )
+    config.app[config_key] = normalized_value.split(",") if normalized_value else []
 
 
 def _format_file_size(size_bytes):
@@ -1932,18 +1900,20 @@ def _render_settings_dialog():
     with st.container():
         # 历史 hide_config 只用于隐藏旧基础设置面板。改为固定设置入口后，该值
         # 不再有用户可见意义，统一迁移为 false，避免旧配置影响后续版本。
-        _set_runtime_config("app", "hide_config", False)
+        config.app["hide_config"] = False
         (
             middle_config_panel,
             right_config_panel,
             cache_config_panel,
             left_config_panel,
+            hifly_config_panel,
         ) = st.tabs(
             [
                 tr("LLM Settings Tab"),
                 tr("Material API Tab"),
                 tr("Cache Management Tab"),
                 tr("Interface Settings Tab"),
+                tr("Hifly Settings Tab"),
             ]
         )
 
@@ -1954,7 +1924,7 @@ def _render_settings_dialog():
                 value=config.ui.get("hide_log", False),
                 key="hide_log_checkbox",
             )
-            _set_runtime_config("ui", "hide_log", hide_log)
+            config.ui["hide_log"] = hide_log
 
         _render_cache_management_settings(cache_config_panel)
 
@@ -1991,7 +1961,7 @@ def _render_settings_dialog():
                 vertical_alignment="top",
             )
             llm_helper = llm_help_panel.container()
-            _set_runtime_config("app", "llm_provider", llm_provider)
+            config.app["llm_provider"] = llm_provider
             llm_provider_spec = get_llm_provider(llm_provider)
             if llm_provider_spec is None:
                 # 正常情况下下拉选项全部来自 Registry，不会进入该分支；保留
@@ -2082,26 +2052,18 @@ def _render_settings_dialog():
                 )
             # 输入框展示 Registry 默认值，但配置只保存真实的用户覆盖值。
             # 这样默认模型、Base URL 更新后，未自定义的用户能够自动跟随。
-            _set_runtime_config(
-                "app",
-                llm_provider_spec.config_key("api_key"),
-                st_llm_api_key,
-            )
-            _set_runtime_config(
-                "app",
-                llm_provider_spec.config_key("base_url"),
+            config.app[llm_provider_spec.config_key("api_key")] = st_llm_api_key
+            config.app[llm_provider_spec.config_key("base_url")] = (
                 normalize_provider_override(
                     st_llm_base_url,
                     llm_default_base_url,
-                ),
+                )
             )
-            _set_runtime_config(
-                "app",
-                llm_provider_spec.config_key("model_name"),
+            config.app[llm_provider_spec.config_key("model_name")] = (
                 normalize_provider_override(
                     st_llm_model_name,
                     llm_provider_spec.default_model,
-                ),
+                )
             )
 
             # Provider 专用字段也由 Registry 声明。例如 Cloudflare AI Gateway
@@ -2114,13 +2076,9 @@ def _render_settings_dialog():
                     type="password" if field.secret else "default",
                     key=f"{llm_provider}_{field.config_suffix}_input",
                 )
-                _set_runtime_config(
-                    "app",
-                    field_config_key,
-                    normalize_provider_override(
-                        field_value,
-                        field.default_value,
-                    ),
+                config.app[field_config_key] = normalize_provider_override(
+                    field_value,
+                    field.default_value,
                 )
 
             if llm_form_panel.button(
@@ -2130,18 +2088,13 @@ def _render_settings_dialog():
                 type="secondary",
                 icon=":material/network_check:",
             ):
-                with config.try_runtime_config_lock() as lock_acquired:
-                    if not lock_acquired:
-                        llm_form_panel.warning(tr("Runtime Configuration Busy"))
-                    else:
-                        with llm_form_panel.spinner(tr("Testing LLM Connection")):
-                            connection_ok, connection_error, connection_elapsed = (
-                                llm.test_connection()
-                            )
+                with llm_form_panel.spinner(tr("Testing LLM Connection")):
+                    with config.runtime_config_lock():
+                        connection_ok, connection_error, connection_elapsed = (
+                            llm.test_connection()
+                        )
 
-                if not lock_acquired:
-                    connection_ok = None
-                elif connection_ok:
+                if connection_ok:
                     llm_form_panel.success(
                         tr("LLM Connection Test Succeeded").format(
                             provider=llm_provider_labels[llm_provider],
@@ -2183,7 +2136,244 @@ def _render_settings_dialog():
             )
             _save_material_api_keys("coverr_api_keys", coverr_api_key)
 
-    _save_runtime_config()
+            st.divider()
+            # Hifly Token 是单值凭据，与上面的多 Key 列表存储格式不同，因此
+            # 直接读写 config.app，不复用 _get/_save_material_api_keys。
+            configured_hifly_key = str(
+                config.app.get("hifly_api_key", "") or ""
+            ).strip()
+            effective_hifly_key = configured_hifly_key or os.getenv(
+                "HIFLY_API_KEY", ""
+            ).strip()
+            entered_hifly_key = st.text_input(
+                tr("Hifly API Key"),
+                value=effective_hifly_key,
+                type="password",
+                key="hifly_api_key_input",
+                help=tr("Hifly API Key Help"),
+            ).strip()
+            # 用户要求已配置的 Key 直接回填到密码输入框。配置值优先于环境变量；
+            # 仅当用户确实修改输入或本来就使用配置时写回，避免把环境变量中的
+            # Key 在无操作的情况下复制进 config.toml。
+            if configured_hifly_key or entered_hifly_key != effective_hifly_key:
+                config.app["hifly_api_key"] = entered_hifly_key
+                # Token 是单值凭据，改动必须立即落盘：数字人面板在 Token 配置
+                # 生效后会发起 hifly 接口调用，若其后渲染异常导致函数末尾的
+                # save_config 不执行，Token 会停留在内存而丢失（多用户模式下
+                # 只保存当前用户快照，绝不应静默落到全局 config.toml）。
+                config.save_config()
+
+            hifly_test_col, _ = st.columns([1, 3])
+            if hifly_test_col.button(
+                tr("Test Hifly Connection"),
+                key="test_hifly_connection",
+                use_container_width=True,
+            ):
+                try:
+                    credits = hifly_service.test_connection()
+                    hifly_test_col.success(
+                        tr("Hifly Connection Test Succeeded").format(credits=credits)
+                    )
+                except hifly_service.HiflyError as exc:
+                    hifly_test_col.error(str(exc))
+
+        # 数字人面板 - 声音克隆、音色参数与数字人克隆。面板内部对 hifly 的
+        # 调用失败以 st.error 展示而不中断；其它意外渲染异常由末尾 finally
+        # 兜底保存，确保用户在本弹窗中的配置修改不会丢失。
+        try:
+            with hifly_config_panel:
+                if not hifly_service.is_enabled():
+                    st.warning(tr("Hifly API Key Required"))
+                else:
+                    st.subheader(tr("Hifly Voice Clone"))
+                    clone_voice_title = st.text_input(
+                        tr("Hifly Voice Clone Title"),
+                        key="hifly_voice_clone_title",
+                        max_chars=20,
+                    ).strip()
+                    clone_voice_file = st.file_uploader(
+                        tr("Hifly Voice Clone Upload"),
+                        type=["mp3", "m4a", "wav"],
+                        key="hifly_voice_clone_uploader",
+                        help=tr("Hifly Voice Clone Upload Help"),
+                    )
+                    if st.button(
+                        tr("Hifly Voice Clone Start"),
+                        key="hifly_voice_clone_button",
+                        type="primary",
+                    ):
+                        if not clone_voice_title:
+                            st.warning(tr("Hifly Voice Clone Title Required"))
+                        elif clone_voice_file is None:
+                            st.warning(tr("Hifly Voice Clone Upload Required"))
+                        else:
+                            try:
+                                temp_path = _save_hifly_clone_upload(clone_voice_file)
+                            except OSError as exc:
+                                st.error(str(exc))
+                            else:
+                                try:
+                                    with st.spinner(tr("Hifly Voice Clone Progress")):
+                                        voice_result = hifly_service.create_voice(
+                                            title=clone_voice_title,
+                                            audio_file=temp_path,
+                                        )
+                                    st.success(
+                                        tr("Hifly Voice Clone Succeeded").format(
+                                            voice=voice_result.get("voice")
+                                        )
+                                    )
+                                    _load_hifly_voices.clear()
+                                except hifly_service.HiflyError as exc:
+                                    st.error(str(exc))
+                                finally:
+                                    _remove_hifly_clone_upload(temp_path)
+
+                    st.divider()
+                    st.subheader(tr("Hifly Voice Edit"))
+                    try:
+                        voices = _load_hifly_voices(hifly_service.get_api_key())
+                    except hifly_service.HiflyError as exc:
+                        voices = []
+                        st.warning(str(exc))
+                    if voices:
+                        voice_options = [item["voice"] for item in voices]
+                        voice_labels = {
+                            item["voice"]: f"{item['title']} ({item['voice']})"
+                            for item in voices
+                        }
+                        selected_voice = stable_selectbox(
+                            tr("Hifly Voice"),
+                            options=voice_options,
+                            default_value=str(config.app.get("digital_human_voice", "") or ""),
+                            key="hifly_voice_edit_select",
+                            format_func=lambda value: voice_labels.get(value, value),
+                        )
+                        rate_col, volume_col, pitch_col = st.columns(3)
+                        voice_rate = rate_col.slider(
+                            tr("Hifly Voice Rate"),
+                            min_value=0.5,
+                            max_value=2.0,
+                            value=1.0,
+                            step=0.05,
+                            key="hifly_voice_rate_slider",
+                        )
+                        voice_volume = volume_col.slider(
+                            tr("Hifly Voice Volume"),
+                            min_value=0.1,
+                            max_value=2.0,
+                            value=1.0,
+                            step=0.05,
+                            key="hifly_voice_volume_slider",
+                        )
+                        voice_pitch = pitch_col.slider(
+                            tr("Hifly Voice Pitch"),
+                            min_value=0.1,
+                            max_value=2.0,
+                            value=1.0,
+                            step=0.05,
+                            key="hifly_voice_pitch_slider",
+                        )
+                        if st.button(
+                            tr("Hifly Voice Edit Apply"),
+                            key="hifly_voice_edit_button",
+                            use_container_width=True,
+                        ):
+                            try:
+                                hifly_service.edit_voice(
+                                    selected_voice,
+                                    rate=voice_rate,
+                                    volume=voice_volume,
+                                    pitch=voice_pitch,
+                                )
+                                st.success(tr("Hifly Voice Edit Succeeded"))
+                                _load_hifly_voices.clear()
+                            except hifly_service.HiflyError as exc:
+                                st.error(str(exc))
+                    else:
+                        st.caption(tr("Hifly No Voices"))
+
+                    st.divider()
+                    st.subheader(tr("Hifly Avatar Clone"))
+                    clone_avatar_type = stable_selectbox(
+                        tr("Hifly Avatar Clone Type"),
+                        options=["video", "image"],
+                        default_value="video",
+                        key="hifly_avatar_clone_type",
+                        format_func=lambda value: (
+                            tr("Hifly Avatar Clone Video")
+                            if value == "video"
+                            else tr("Hifly Avatar Clone Image")
+                        ),
+                    )
+                    clone_avatar_title = st.text_input(
+                        tr("Hifly Avatar Clone Title"),
+                        key="hifly_avatar_clone_title",
+                        max_chars=20,
+                    ).strip()
+                    clone_avatar_model = 2
+                    if clone_avatar_type == "video":
+                        clone_avatar_file = st.file_uploader(
+                            tr("Hifly Avatar Clone Video"),
+                            type=["mp4", "mov"],
+                            key="hifly_avatar_clone_video_uploader",
+                            help=tr("Hifly Avatar Clone Video Help"),
+                        )
+                    else:
+                        clone_avatar_file = st.file_uploader(
+                            tr("Hifly Avatar Clone Image"),
+                            type=["jpg", "jpeg", "png"],
+                            key="hifly_avatar_clone_image_uploader",
+                            help=tr("Hifly Avatar Clone Image Help"),
+                        )
+                        clone_avatar_model = stable_selectbox(
+                            tr("Hifly Avatar Clone Model"),
+                            options=[1, 2],
+                            default_value=2,
+                            key="hifly_avatar_clone_model",
+                            format_func=lambda value: (
+                                tr("Hifly Avatar Model V1") if value == 1 else tr("Hifly Avatar Model V2")
+                            ),
+                        )
+                    if st.button(
+                        tr("Hifly Avatar Clone Start"),
+                        key="hifly_avatar_clone_button",
+                        type="primary",
+                    ):
+                        if clone_avatar_file is None:
+                            st.warning(tr("Hifly Avatar Clone Upload Required"))
+                        else:
+                            try:
+                                temp_path = _save_hifly_clone_upload(clone_avatar_file)
+                            except OSError as exc:
+                                st.error(str(exc))
+                            else:
+                                try:
+                                    with st.spinner(tr("Hifly Avatar Clone Progress")):
+                                        if clone_avatar_type == "video":
+                                            avatar_result = hifly_service.create_avatar_by_video(
+                                                video_file=temp_path,
+                                                title=clone_avatar_title,
+                                            )
+                                        else:
+                                            avatar_result = hifly_service.create_avatar_by_image(
+                                                image_file=temp_path,
+                                                title=clone_avatar_title,
+                                                model=clone_avatar_model,
+                                            )
+                                    st.success(
+                                        tr("Hifly Avatar Clone Succeeded").format(
+                                            avatar=avatar_result.get("avatar")
+                                        )
+                                    )
+                                    _load_hifly_digital_humans.clear()
+                                except hifly_service.HiflyError as exc:
+                                    st.error(str(exc))
+                                finally:
+                                    _remove_hifly_clone_upload(temp_path)
+                    st.caption(tr("Hifly Avatar Clone Credit Hint"))
+        finally:
+            config.save_config()
 
 
 # -----------------------------------------------------------------------------
@@ -2196,10 +2386,9 @@ def _render_script_settings(panel, params):
     with panel:
         with st.container(border=True):
             st.write(tr("Video Script Settings"))
-            params.video_subject = st.text_area(
+            params.video_subject = st.text_input(
                 tr("Video Subject"),
                 placeholder=tr("Video Subject Placeholder"),
-                height=96,
                 key="video_subject",
             ).strip()
 
@@ -2291,29 +2480,20 @@ def _render_script_settings(panel, params):
                     st.warning(tr("Please Enter the Video Subject First"))
                 else:
                     with st.spinner(tr("Generating Video Script and Keywords")):
-
-                        def generate_script_and_terms(app_config_snapshot):
+                        with config.runtime_config_lock():
                             script = llm.generate_script(
                                 video_subject=params.video_subject,
                                 language=params.video_language,
                                 paragraph_number=params.paragraph_number,
                                 video_script_prompt=params.video_script_prompt,
                                 custom_system_prompt=params.custom_system_prompt,
-                                app_config=app_config_snapshot,
                             )
                             terms = llm.generate_terms(
                                 params.video_subject,
                                 script,
                                 amount=8 if params.match_materials_to_script else 5,
                                 match_script_order=params.match_materials_to_script,
-                                app_config=app_config_snapshot,
                             )
-                            return script, terms
-
-                        script, terms = _run_llm_read_operation(
-                            "generate_script_and_terms",
-                            generate_script_and_terms,
-                        )
                         if "Error: " in script:
                             st.error(tr(script))
                         elif "Error: " in terms:
@@ -2340,16 +2520,13 @@ def _render_script_settings(panel, params):
                     st.warning(tr("Please Enter the Video Subject"))
                 else:
                     with st.spinner(tr("Generating Video Keywords")):
-                        terms = _run_llm_read_operation(
-                            "generate_terms",
-                            lambda app_config_snapshot: llm.generate_terms(
+                        with config.runtime_config_lock():
+                            terms = llm.generate_terms(
                                 params.video_subject,
                                 params.video_script,
                                 amount=8 if params.match_materials_to_script else 5,
                                 match_script_order=params.match_materials_to_script,
-                                app_config=app_config_snapshot,
-                            ),
-                        )
+                            )
                         if "Error: " in terms:
                             st.error(tr(terms))
                         else:
@@ -2360,6 +2537,231 @@ def _render_script_settings(panel, params):
                 help=tr("Video Keywords Help"),
                 key="video_terms",
             )
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _load_hifly_digital_humans(api_key: str):
+    """缓存数字人列表（公共 + 自己的）；Token 变化时缓存自动失效。"""
+    return hifly_service.list_digital_humans()
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _load_hifly_voices(api_key: str):
+    """缓存音色列表（公共 + 自己克隆的）；Token 变化时缓存自动失效。"""
+    return hifly_service.list_voices()
+
+
+def _save_hifly_clone_upload(uploaded_file) -> str:
+    """把数字人/声音克隆上传文件保存到临时目录，返回本地路径。
+
+    分块复制避免 500MB 级克隆视频整文件读入内存；写盘失败时清理半成品，
+    不让异常路径残留孤儿临时文件。
+    """
+    temp_dir = utils.storage_dir("temp", create=True)
+    extension = os.path.splitext(uploaded_file.name)[1].lower() or ""
+    target_path = os.path.join(temp_dir, f"hifly-clone-{uuid4().hex}{extension}")
+    try:
+        with open(target_path, "wb") as buffer:
+            shutil.copyfileobj(uploaded_file.file, buffer, length=1024 * 1024)
+    except OSError:
+        try:
+            os.remove(target_path)
+        except OSError:
+            pass
+        raise
+    return target_path
+
+
+def _remove_hifly_clone_upload(temp_path: str) -> None:
+    """尽力清理克隆上传的临时文件。"""
+    if not temp_path or not os.path.exists(temp_path):
+        return
+    try:
+        os.remove(temp_path)
+    except OSError as exc:
+        logger.warning(
+            f"failed to remove hifly clone temp file: path={temp_path}, error={exc}"
+        )
+
+
+def _render_hifly_digital_human_settings(params):
+    """渲染 hifly 数字人专属设置：驱动方式、数字人选择与高级参数。"""
+    if not hifly_service.is_enabled():
+        st.warning(tr("Hifly API Key Required"))
+        return
+
+    try:
+        digital_humans = _load_hifly_digital_humans(hifly_service.get_api_key())
+    except hifly_service.HiflyError as exc:
+        st.warning(str(exc))
+        return
+
+    if not digital_humans:
+        st.warning(tr("Hifly Digital Humans Load Failed"))
+        return
+
+    # 驱动方式：音频驱动复用项目 TTS 音频；文本驱动使用 hifly 音色。
+    # config.app 优先（记住上次选择），params 兜底（任务恢复时由恢复函数写入
+    # session_state，但 params 恒为 schema 默认值，不能作为持久记忆来源）。
+    drive_options = [
+        (tr("Hifly Drive Audio"), "audio"),
+        (tr("Hifly Drive TTS"), "tts"),
+    ]
+    saved_drive = str(
+        config.app.get("digital_human_drive", "")
+        or getattr(params, "digital_human_drive", "")
+        or "audio"
+    )
+    if saved_drive not in ("audio", "tts"):
+        saved_drive = "audio"
+    params.digital_human_drive = stable_selectbox(
+        tr("Hifly Drive Mode"),
+        options=[value for _, value in drive_options],
+        default_value=saved_drive,
+        key="hifly_drive_select",
+        format_func=lambda value: dict((v, label) for label, v in drive_options)[value],
+        help=tr("Hifly Drive Mode Help"),
+    )
+    config.app["digital_human_drive"] = params.digital_human_drive
+
+    options = [item["avatar"] for item in digital_humans]
+    labels = {
+        item["avatar"]: (
+            f"{item['title']} "
+            + (tr("Hifly Avatar Mine") if item.get("kind") == 1 else tr("Hifly Avatar Public"))
+        )
+        for item in digital_humans
+    }
+    saved_avatar = str(config.app.get("digital_human_avatar", "") or "")
+    if saved_avatar not in options:
+        saved_avatar = options[0]
+    params.digital_human_avatar = stable_selectbox(
+        tr("Hifly Avatar"),
+        options=options,
+        default_value=saved_avatar,
+        key="hifly_avatar_select",
+        format_func=lambda value: labels.get(value, value),
+    )
+    config.app["digital_human_avatar"] = params.digital_human_avatar
+
+    if params.digital_human_drive == "tts":
+        try:
+            voices = _load_hifly_voices(hifly_service.get_api_key())
+        except hifly_service.HiflyError as exc:
+            st.warning(str(exc))
+            voices = []
+        if voices:
+            voice_options = [item["voice"] for item in voices]
+            voice_labels = {
+                item["voice"]: (
+                    f"{item['title']} "
+                    + (
+                        tr("Hifly Voice Mine")
+                        if item.get("kind") == 1
+                        else tr("Hifly Voice Public")
+                    )
+                )
+                for item in voices
+            }
+            saved_voice = str(config.app.get("digital_human_voice", "") or "")
+            if saved_voice not in voice_options:
+                saved_voice = voice_options[0]
+            params.digital_human_voice = stable_selectbox(
+                tr("Hifly Voice"),
+                options=voice_options,
+                default_value=saved_voice,
+                key="hifly_voice_select",
+                format_func=lambda value: voice_labels.get(value, value),
+            )
+            config.app["digital_human_voice"] = params.digital_human_voice
+        else:
+            # 音色列表不可用时仍继续渲染高级设置；生成前校验会拦截缺音色任务。
+            st.warning(tr("Hifly No Voices"))
+
+        params.digital_human_subtitle_show = st.checkbox(
+            tr("Hifly Subtitle Show"),
+            value=bool(getattr(params, "digital_human_subtitle_show", True)),
+            key="hifly_subtitle_show_checkbox",
+            help=tr("Hifly Subtitle Show Help"),
+        )
+        if params.digital_human_subtitle_show:
+            subtitle_font_col, subtitle_primary_col, subtitle_outline_col = st.columns(3)
+            params.digital_human_subtitle_font_size = subtitle_font_col.number_input(
+                tr("Hifly Subtitle Font Size"),
+                min_value=20,
+                max_value=200,
+                value=int(getattr(params, "digital_human_subtitle_font_size", 100) or 100),
+                step=10,
+                key="hifly_subtitle_font_size_input",
+            )
+            params.digital_human_subtitle_primary_color = subtitle_primary_col.text_input(
+                tr("Hifly Subtitle Primary Color"),
+                value=str(getattr(params, "digital_human_subtitle_primary_color", "") or "#FFFFFF"),
+                key="hifly_subtitle_primary_color_input",
+            ).strip()
+            params.digital_human_subtitle_outline_color = subtitle_outline_col.text_input(
+                tr("Hifly Subtitle Outline Color"),
+                value=str(getattr(params, "digital_human_subtitle_outline_color", "") or "#000000"),
+                key="hifly_subtitle_outline_color_input",
+            ).strip()
+        else:
+            # 关闭内置字幕意味着生成后必须用 whisper 从视频转写；当前字幕
+            # 提供方不是 whisper 时实际不会转写，必须提前告知用户，否则成片
+            # 会静默丢失字幕。
+            subtitle_provider = str(
+                config.app.get("subtitle_provider", "edge")
+            ).strip().lower()
+            if subtitle_provider != "whisper":
+                st.warning(
+                    tr("Hifly Subtitle Show Disabled Warning").format(
+                        provider=subtitle_provider or "edge"
+                    )
+                )
+            else:
+                st.caption(tr("Hifly Subtitle Show Disabled Hint"))
+
+    with st.container(key="advanced_settings_hifly"):
+        with st.expander(tr("Hifly Advanced Settings"), expanded=False):
+            params.digital_human_title = st.text_input(
+                tr("Hifly Title"),
+                value=str(params.digital_human_title or ""),
+                key="hifly_title_input",
+                help=tr("Hifly Title Help"),
+            ).strip()
+
+            aigc_options = [
+                (tr("Hifly AIGC Follow Account"), 0),
+                (tr("Hifly AIGC Enable"), 1),
+                (tr("Hifly AIGC Disable"), 2),
+            ]
+            selected_aigc = stable_selectbox(
+                tr("Hifly AIGC Flag"),
+                options=[value for _, value in aigc_options],
+                default_value=0,
+                key="hifly_aigc_flag_select",
+                format_func=lambda value: dict(
+                    (v, label) for label, v in aigc_options
+                )[value],
+            )
+            params.digital_human_aigc_flag = selected_aigc
+
+            params.digital_human_video_start_msec = st.number_input(
+                tr("Hifly Video Start Msec"),
+                min_value=0,
+                value=0,
+                step=1000,
+                key="hifly_video_start_msec_input",
+                help=tr("Hifly Video Start Msec Help"),
+            )
+
+            params.digital_human_raw_output = st.checkbox(
+                tr("Hifly Raw Output"),
+                value=bool(params.digital_human_raw_output),
+                key="hifly_raw_output_checkbox",
+                help=tr("Hifly Raw Output Help"),
+            )
+
+    st.caption(tr("Will Consume Hifly Credits"))
 
 
 def _render_video_settings(panel, params):
@@ -2377,6 +2779,7 @@ def _render_video_settings(panel, params):
                 (tr("Pixabay"), "pixabay"),
                 (tr("Coverr"), "coverr"),
                 (tr("Local file"), "local"),
+                (tr("Hifly Digital Human"), "hifly"),
             ]
 
             saved_video_source_name = config.app.get("video_source", "pexels")
@@ -2390,7 +2793,7 @@ def _render_video_settings(panel, params):
                     (v, label) for label, v in video_sources
                 )[value],
             )
-            _set_runtime_config("app", "video_source", params.video_source)
+            config.app["video_source"] = params.video_source
 
             if params.video_source == "local":
                 # Streamlit 的文件类型校验对扩展名大小写敏感，这里同时放行大小写两种形式。
@@ -2405,6 +2808,8 @@ def _render_video_settings(panel, params):
                     accept_multiple_files=True,
                     key="local_video_materials_uploader",
                 )
+            elif params.video_source == "hifly":
+                _render_hifly_digital_human_settings(params)
 
             # 文案顺序匹配会从关键词生成到最终合成全程保持叙事顺序，因此开启时
             # 顺序拼接是唯一符合实际执行逻辑的选项。同步控件值可避免界面仍显示
@@ -2428,11 +2833,7 @@ def _render_video_settings(panel, params):
                 key="match_materials_to_script",
                 on_change=sync_script_order_concat_mode,
             )
-            _set_runtime_config(
-                "app",
-                "match_materials_to_script",
-                params.match_materials_to_script,
-            )
+            config.app["match_materials_to_script"] = params.match_materials_to_script
 
             # 视频转场模式
             video_transition_modes = [
@@ -2537,9 +2938,9 @@ def _render_video_settings(panel, params):
             )
             if selected_video_codec == DEFAULT_VIDEO_CODEC_OPTION:
                 # 默认模式不持久化具体编码器，让配置表达“跟随项目默认值”。
-                _delete_runtime_config("app", "video_codec")
+                config.app.pop("video_codec", None)
             else:
-                _set_runtime_config("app", "video_codec", selected_video_codec)
+                config.app["video_codec"] = selected_video_codec
     return uploaded_files
 
 
@@ -2955,7 +3356,7 @@ def _render_elevenlabs_api_key_input(label_key):
     # 环境变量仅用于当前进程，不在用户未修改时自动复制到 config.toml。
     # 已有配置或用户主动修改输入时才更新本机配置，与 Sonilo 行为保持一致。
     if configured_key or entered_key != effective_key:
-        _set_runtime_config("elevenlabs", "api_key", entered_key)
+        config.elevenlabs["api_key"] = entered_key
     return entered_key
 
 
@@ -2991,7 +3392,7 @@ def _render_background_music_settings(params, elevenlabs_api_key_rendered=False)
         # 仅当用户确实修改输入或本来就使用配置时写回，避免把环境变量中的 Key
         # 在无操作的情况下复制进 config.toml。
         if configured_key or entered_key != effective_key:
-            _set_runtime_config("app", "sonilo_api_key", entered_key)
+            config.app["sonilo_api_key"] = entered_key
     elif params.bgm_type == "elevenlabs":
         if elevenlabs_api_key_rendered:
             # TTS 区域已经渲染共享输入框时不再创建第二个 widget，避免两个独立
@@ -3008,7 +3409,9 @@ def _render_background_music_settings(params, elevenlabs_api_key_rendered=False)
         format_func=lambda value: f"{int(value * 100)}%",
         disabled=not params.bgm_type,
     )
-    bgm_enabled = bgm_service.should_use_bgm(params.bgm_type, params.bgm_volume)
+    bgm_enabled = bgm_service.should_use_bgm(
+        params.bgm_type, params.bgm_volume
+    )
 
     if params.bgm_type == "custom":
         uploaded_bgm_file = st.file_uploader(
@@ -3026,7 +3429,9 @@ def _render_background_music_settings(params, elevenlabs_api_key_rendered=False)
         )
         if uploaded_bgm_file is not None and bgm_enabled:
             try:
-                safe_name = bgm_service.sanitize_upload_filename(uploaded_bgm_file.name)
+                safe_name = bgm_service.sanitize_upload_filename(
+                    uploaded_bgm_file.name
+                )
                 # Streamlit 在调整音量等任意控件后都会重新执行页面。使用内容哈希
                 # 区分上传文件，并在当前会话内缓存完整解码结果，既不能只凭同名、
                 # 同大小文件误用旧结果，也避免每次 rerun 都重复调用 FFmpeg。
@@ -3076,7 +3481,9 @@ def _render_background_music_settings(params, elevenlabs_api_key_rendered=False)
 
                 if cached_validation.get("error"):
                     if cached_validation.get("error_type") == "service":
-                        raise bgm_service.BgmServiceError(cached_validation["error"])
+                        raise bgm_service.BgmServiceError(
+                            cached_validation["error"]
+                        )
                     raise bgm_service.BgmUploadError(cached_validation["error"])
             except bgm_service.BgmUploadError:
                 # 非法文件不能沿用上一次有效上传的名称，否则任务参数可能仍指向
@@ -3090,7 +3497,9 @@ def _render_background_music_settings(params, elevenlabs_api_key_rendered=False)
             else:
                 # 完整解码校验通过后才展示播放器和“已就绪”。文件仍只在点击
                 # 生成时持久化，用户仅预览或随后移除文件不会污染 storage/bgm。
-                uploaded_mime_type = str(getattr(uploaded_bgm_file, "type", "") or "")
+                uploaded_mime_type = str(
+                    getattr(uploaded_bgm_file, "type", "") or ""
+                )
                 preview_mime_type = (
                     uploaded_mime_type
                     if uploaded_mime_type.startswith("audio/")
@@ -3205,7 +3614,7 @@ def _render_audio_settings(panel, params):
                 format_func=lambda value: voice_mode_labels[value],
                 width="stretch",
             )
-            _set_runtime_config("ui", "voice_mode", voice_mode)
+            config.ui["voice_mode"] = voice_mode
             tts_mode_enabled = voice_mode == VOICE_MODE_TTS
 
             # Provider 下拉只负责选择自动配音服务；无配音已经由上方模式控制，
@@ -3238,7 +3647,7 @@ def _render_audio_settings(panel, params):
                 # 非自动配音模式不渲染 TTS 控件，但保留上次选择，切回后可以继续使用。
                 selected_tts_server = saved_tts_server
 
-            _set_runtime_config("ui", "tts_server", selected_tts_server)
+            config.ui["tts_server"] = selected_tts_server
 
             # 服务说明紧跟 Provider 选择，先告诉用户需要准备什么，再进入音色和
             # 凭证配置。没有说明的 Provider 不渲染空提示块。
@@ -3273,9 +3682,7 @@ def _render_audio_settings(panel, params):
                     config.elevenlabs.get("api_key", ""),
                 )
                 if saved_elevenlabs_api_key:
-                    _set_runtime_config(
-                        "elevenlabs", "api_key", saved_elevenlabs_api_key
-                    )
+                    config.elevenlabs["api_key"] = saved_elevenlabs_api_key
                 cache_key = f"elevenlabs_voices_{saved_elevenlabs_api_key}"
                 if cache_key not in st.session_state:
                     st.session_state[cache_key] = voice.get_elevenlabs_voices(
@@ -3350,7 +3757,7 @@ def _render_audio_settings(panel, params):
                 if not voice.is_no_voice(voice_name):
                     # 占位 sentinel 仅用于非自动模式的禁用展示，不覆盖用户上一次
                     # 真正选择的音色，切回自动配音后可以恢复原设置。
-                    _set_runtime_config("ui", "voice_name", voice_name)
+                    config.ui["voice_name"] = voice_name
             elif tts_mode_enabled:
                 # 如果没有声音可选，显示提示信息
                 st.warning(
@@ -3360,7 +3767,7 @@ def _render_audio_settings(panel, params):
                 )
                 voice_name = ""
                 params.voice_name = ""
-                _set_runtime_config("ui", "voice_name", "")
+                config.ui["voice_name"] = ""
             else:
                 # 非自动配音模式不显示音色控件，只复用保存值维持参数结构稳定。
                 voice_name = saved_voice_name or voice.NO_VOICE_NAME
@@ -3384,8 +3791,8 @@ def _render_audio_settings(panel, params):
                     type="password",
                     key="azure_speech_key_input",
                 )
-                _set_runtime_config("azure", "speech_region", azure_speech_region)
-                _set_runtime_config("azure", "speech_key", azure_speech_key)
+                config.azure["speech_region"] = azure_speech_region
+                config.azure["speech_key"] = azure_speech_key
 
             if tts_mode_enabled and selected_tts_server == "gemini-tts":
                 # Gemini TTS 与 Gemini LLM 共用同一份密钥；在音频面板提供直接入口，
@@ -3396,7 +3803,7 @@ def _render_audio_settings(panel, params):
                     type="password",
                     key="gemini_tts_api_key_input",
                 )
-                _set_runtime_config("app", "gemini_api_key", gemini_tts_api_key)
+                config.app["gemini_api_key"] = gemini_tts_api_key
 
             # 当选择硅基流动时，显示API key输入框和说明信息
             if tts_mode_enabled and (
@@ -3412,7 +3819,7 @@ def _render_audio_settings(panel, params):
                     key="siliconflow_api_key_input",
                 )
 
-                _set_runtime_config("siliconflow", "api_key", siliconflow_api_key)
+                config.siliconflow["api_key"] = siliconflow_api_key
 
             # 当选择 Xiaomi MiMo TTS 时，复用 MiMo LLM provider 的 API Key。
             # 这样用户如果同时使用 MiMo 生成文案和语音，只需要维护一份密钥。
@@ -3429,7 +3836,7 @@ def _render_audio_settings(panel, params):
                     key="mimo_tts_api_key_input",
                 )
 
-                _set_runtime_config("app", "mimo_api_key", mimo_api_key)
+                config.app["mimo_api_key"] = mimo_api_key
 
             # ElevenLabs API key section
             if tts_mode_enabled and (
@@ -3457,7 +3864,7 @@ def _render_audio_settings(panel, params):
                     default_value=saved_elevenlabs_model,
                     key="elevenlabs_model_select",
                 )
-                _set_runtime_config("elevenlabs", "model_id", elevenlabs_model)
+                config.elevenlabs["model_id"] = elevenlabs_model
 
             # Chatterbox API settings section (self-hosted, OpenAI-compatible)
             if tts_mode_enabled and (
@@ -3471,9 +3878,7 @@ def _render_audio_settings(panel, params):
                     key="chatterbox_base_url_input",
                     placeholder=tr("Chatterbox Base URL Placeholder"),
                 )
-                _set_runtime_config(
-                    "chatterbox", "base_url", (chatterbox_base_url or "").strip()
-                )
+                config.chatterbox["base_url"] = (chatterbox_base_url or "").strip()
 
                 chatterbox_api_key = st.text_input(
                     tr("Chatterbox API Key"),
@@ -3481,18 +3886,16 @@ def _render_audio_settings(panel, params):
                     type="password",
                     key="chatterbox_api_key_input",
                 )
-                _set_runtime_config("chatterbox", "api_key", chatterbox_api_key)
+                config.chatterbox["api_key"] = chatterbox_api_key
 
                 chatterbox_model = st.text_input(
                     tr("Chatterbox Model"),
                     value=config.chatterbox.get("model_id") or DEFAULT_CHATTERBOX_MODEL,
                     key="chatterbox_model_input",
                 )
-                _set_runtime_config(
-                    "chatterbox",
-                    "model_id",
-                    (chatterbox_model or DEFAULT_CHATTERBOX_MODEL).strip(),
-                )
+                config.chatterbox["model_id"] = (
+                    chatterbox_model or DEFAULT_CHATTERBOX_MODEL
+                ).strip()
 
                 _saved_chatterbox_voices = (
                     _parse_chatterbox_voices(config.chatterbox.get("voices"))
@@ -3506,10 +3909,8 @@ def _render_audio_settings(panel, params):
                     key="chatterbox_voices_input",
                     placeholder=tr("Chatterbox Voices Placeholder"),
                 )
-                _set_runtime_config(
-                    "chatterbox",
-                    "voices",
-                    _parse_chatterbox_voices(chatterbox_voices),
+                config.chatterbox["voices"] = _parse_chatterbox_voices(
+                    chatterbox_voices
                 )
 
             # 三种模式只渲染当前任务真正需要的控件。自动配音可调音量和语速；
@@ -3598,6 +3999,30 @@ def _render_subtitle_settings(panel, params):
                 key="subtitle_enabled_checkbox",
             )
             subtitle_settings_disabled = not params.subtitle_enabled
+
+            renderer_options = [
+                (tr("Subtitle Renderer MoviePy"), "moviepy"),
+                (tr("Subtitle Renderer Vox"), "vox"),
+            ]
+            saved_renderer = str(
+                getattr(params, "subtitle_renderer", "")
+                or config.ui.get("subtitle_renderer", "moviepy")
+            )
+            if saved_renderer not in ("moviepy", "vox"):
+                saved_renderer = "moviepy"
+            params.subtitle_renderer = stable_selectbox(
+                tr("Subtitle Renderer"),
+                options=[value for _, value in renderer_options],
+                default_value=saved_renderer,
+                key="subtitle_renderer_select",
+                disabled=subtitle_settings_disabled,
+                format_func=lambda value: dict(
+                    (v, label) for label, v in renderer_options
+                )[value],
+                help=tr("Subtitle Renderer Help"),
+            )
+            config.ui["subtitle_renderer"] = params.subtitle_renderer
+
             font_names = get_all_fonts()
             saved_font_name = config.ui.get(
                 "font_name", DEFAULT_SUBTITLE_SETTINGS["font_name"]
@@ -3612,7 +4037,7 @@ def _render_subtitle_settings(panel, params):
                 key="font_name_select",
                 disabled=subtitle_settings_disabled,
             )
-            _set_runtime_config("ui", "font_name", params.font_name)
+            config.ui["font_name"] = params.font_name
 
             subtitle_positions = [
                 (tr("Top"), "top"),
@@ -3639,7 +4064,7 @@ def _render_subtitle_settings(panel, params):
                 disabled=subtitle_settings_disabled,
             )
             params.subtitle_position = selected_subtitle_position
-            _set_runtime_config("ui", "subtitle_position", params.subtitle_position)
+            config.ui["subtitle_position"] = params.subtitle_position
 
             if params.subtitle_position == "custom":
                 saved_custom_position = config.ui.get(
@@ -3658,9 +4083,7 @@ def _render_subtitle_settings(panel, params):
                     if params.custom_position < 0 or params.custom_position > 100:
                         st.error(tr("Please enter a value between 0 and 100"))
                     else:
-                        _set_runtime_config(
-                            "ui", "custom_position", params.custom_position
-                        )
+                        config.ui["custom_position"] = params.custom_position
                 except ValueError:
                     st.error(tr("Please enter a valid number"))
 
@@ -3677,7 +4100,7 @@ def _render_subtitle_settings(panel, params):
                     key="font_color_picker",
                     disabled=subtitle_settings_disabled,
                 )
-                _set_runtime_config("ui", "text_fore_color", params.text_fore_color)
+                config.ui["text_fore_color"] = params.text_fore_color
 
             with font_cols[1]:
                 saved_font_size = config.ui.get(
@@ -3691,7 +4114,7 @@ def _render_subtitle_settings(panel, params):
                     key="font_size_slider",
                     disabled=subtitle_settings_disabled,
                 )
-                _set_runtime_config("ui", "font_size", params.font_size)
+                config.ui["font_size"] = params.font_size
 
             stroke_cols = st.columns([0.42, 0.58])
             with stroke_cols[0]:
@@ -3731,11 +4154,7 @@ def _render_subtitle_settings(panel, params):
                     key="subtitle_background_enabled_checkbox",
                     disabled=subtitle_settings_disabled,
                 )
-            _set_runtime_config(
-                "ui",
-                "subtitle_background_enabled",
-                subtitle_background_enabled,
-            )
+            config.ui["subtitle_background_enabled"] = subtitle_background_enabled
 
             # 背景颜色和圆角样式都从属于字幕背景开关。子控件始终保留在页面中，
             # 父开关关闭时统一禁用，避免一个控件消失而另一个控件禁用造成布局跳动。
@@ -3756,11 +4175,7 @@ def _render_subtitle_settings(panel, params):
                     disabled=subtitle_settings_disabled
                     or not subtitle_background_enabled,
                 )
-            _set_runtime_config(
-                "ui",
-                "subtitle_background_color",
-                selected_subtitle_background_color,
-            )
+            config.ui["subtitle_background_color"] = selected_subtitle_background_color
             params.text_background_color = (
                 selected_subtitle_background_color
                 if subtitle_background_enabled
@@ -3792,10 +4207,8 @@ def _render_subtitle_settings(panel, params):
                 else False
             )
             if not subtitle_settings_disabled and subtitle_background_enabled:
-                _set_runtime_config(
-                    "ui",
-                    "rounded_subtitle_background",
-                    selected_rounded_subtitle_background,
+                config.ui["rounded_subtitle_background"] = (
+                    selected_rounded_subtitle_background
                 )
 
             if video.subtitle_colors_are_indistinguishable(params):
@@ -3830,9 +4243,9 @@ def _render_generation_controls(
     """
     校验生成依赖、提交任务，并渲染日志与成片结果。
 
-    返回本次页面执行是否成功提交了新任务。提交前已经请求非阻塞保存，调用方
-    据此跳过页面末尾的重复请求。主脚本必须及时结束，定时 Fragment 才能持续
-    刷新进度和任务日志。
+    返回本次页面执行是否成功提交了新任务。提交前已经保存过配置，调用方据此
+    跳过页面末尾的重复保存，避免后台长任务先持有配置锁后阻塞 Streamlit 主
+    脚本。主脚本必须及时结束，定时 Fragment 才能持续刷新进度和任务日志。
     """
     restore_upload_requirements = st.session_state.get(
         "task_restore_upload_requirements", {}
@@ -3867,7 +4280,7 @@ def _render_generation_controls(
     )
     render_onboarding_tour()
     if start_button:
-        _save_runtime_config()
+        config.save_config()
         task_id = st.session_state.get("pending_generation_task_id") or str(uuid4())
         _add_active_generation_task(
             task_id,
@@ -3878,7 +4291,13 @@ def _render_generation_controls(
             st.error(tr("Video Script and Subject Cannot Both Be Empty"))
             st.stop()
 
-        if params.video_source not in ["pexels", "pixabay", "coverr", "local"]:
+        if params.video_source not in [
+            "pexels",
+            "pixabay",
+            "coverr",
+            "local",
+            "hifly",
+        ]:
             _remove_active_generation_task(task_id)
             st.error(tr("Please Select a Valid Video Source"))
             st.stop()
@@ -3902,6 +4321,25 @@ def _render_generation_controls(
         ):
             _remove_active_generation_task(task_id)
             st.error(tr("Please Enter the Coverr API Key"))
+            st.stop()
+
+        if params.video_source == "hifly" and not hifly_service.is_enabled():
+            _remove_active_generation_task(task_id)
+            st.error(tr("Hifly API Key Required"))
+            st.stop()
+
+        if params.video_source == "hifly" and not params.digital_human_avatar:
+            _remove_active_generation_task(task_id)
+            st.error(tr("Please Select a Hifly Digital Human"))
+            st.stop()
+
+        if (
+            params.video_source == "hifly"
+            and params.digital_human_drive == "tts"
+            and not params.digital_human_voice
+        ):
+            _remove_active_generation_task(task_id)
+            st.error(tr("Please Select a Hifly Voice"))
             st.stop()
 
         if (
@@ -4054,11 +4492,14 @@ def _render_generation_controls(
             st.toast(tr("Generating Video"))
             logger.info(tr("Start Generating Video"))
             logger.info(utils.to_json(params))
+            current_user = st.session_state.get("current_user") or {}
             webui_task.submit_generation(
                 task_id=task_id,
                 params=params,
                 capture_logs=not config.ui.get("hide_log", False),
                 voice_preview=reusable_voice_preview,
+                user_id=current_user.get("id"),
+                user_config=st.session_state.get("user_config"),
             )
         except Exception:
             _remove_active_generation_task(task_id)
@@ -4072,8 +4513,401 @@ def _render_generation_controls(
     return start_button
 
 
+def _load_or_init_user_config(user):
+    """加载用户配置；首次访问时初始化（admin 继承平台配置，普通用户用模板）。"""
+    stored = db.load_user_config(user["id"])
+    if stored is not None:
+        return stored
+    if user["role"] == "admin":
+        cfg = config.get_platform_config_copy()
+    else:
+        cfg = config.get_default_user_config()
+    db.save_user_config(user["id"], cfg)
+    logger.info(f"initialized user config, user_id={user['id']}")
+    return cfg
+
+
+def _setup_user_config_override(user):
+    """为当前会话加载用户配置并设置为线程覆盖层。
+
+    ``user_config`` 与 override 引用同一 dict，设置面板的修改（写 config.app）
+    会直接反映到缓存，save_config 时再持久化到 SQLite。
+    """
+    cfg = st.session_state.get("user_config")
+    if cfg is None:
+        cfg = _load_or_init_user_config(user)
+        st.session_state["user_config"] = cfg
+    config.set_user_config_override(cfg, user_id=user["id"])
+
+
+def _establish_session(user):
+    """登录成功：写入会话状态并刷新页面。"""
+    st.session_state["current_user"] = {
+        "id": user.id,
+        "username": user.username,
+        "role": user.role,
+    }
+    st.session_state.pop("user_config", None)
+    st.toast(tr("Login Succeeded").format(username=user.username))
+    if user.role == "admin" and user.username == auth_service.DEFAULT_ADMIN_USERNAME:
+        st.info(tr("Default Admin Password Warning"))
+    st.rerun()
+
+
+def _logout():
+    """退出登录：清理会话状态与配置覆盖层。"""
+    config.clear_user_config_override()
+    for key in ("current_user", "user_config", "admin_panel_open", "admin_page"):
+        st.session_state.pop(key, None)
+    st.rerun()
+
+
+def _render_login_page():
+    """未登录时渲染登录/注册页面，不渲染主界面。"""
+    st.title(tr("Login Required"))
+    login_tab, register_tab = st.tabs([tr("Login"), tr("Register")])
+
+    with login_tab:
+        with st.form("login_form"):
+            username = st.text_input(tr("Username"), key="login_username")
+            password = st.text_input(
+                tr("Password"), type="password", key="login_password"
+            )
+            submitted = st.form_submit_button(
+                tr("Login"), type="primary", use_container_width=True
+            )
+            if submitted:
+                try:
+                    user = auth_service.authenticate(username, password)
+                    _establish_session(user)
+                except auth_service.AuthError as exc:
+                    st.error(str(exc))
+
+    with register_tab:
+        if not db.is_open_registration():
+            st.warning(tr("Registration Disabled"))
+        else:
+            with st.form("register_form"):
+                reg_username = st.text_input(
+                    tr("Register Username"), key="register_username"
+                )
+                reg_password = st.text_input(
+                    tr("Register Password"), type="password", key="register_password"
+                )
+                reg_confirm = st.text_input(
+                    tr("Register Confirm Password"),
+                    type="password",
+                    key="register_confirm",
+                )
+                submitted_reg = st.form_submit_button(
+                    tr("Register"), use_container_width=True
+                )
+                if submitted_reg:
+                    if reg_password != reg_confirm:
+                        st.error(tr("Password Mismatch"))
+                    else:
+                        try:
+                            user = auth_service.register_user(
+                                reg_username, reg_password
+                            )
+                            _establish_session(user)
+                        except auth_service.AuthError as exc:
+                            st.error(str(exc))
+
+    st.stop()
+
+
+def _render_user_bar(actions_col):
+    """顶部栏用户区：用户名、角色、管理后台入口与退出。"""
+    user = st.session_state.get("current_user")
+    if user is None:
+        return
+    role_badge = "⭐ " + tr("Admin") if user["role"] == "admin" else tr("User Role")
+    actions_col.caption(f"👤 {user['username']} · {role_badge}")
+    if user["role"] == "admin":
+        actions_col.button(
+            tr("Admin Panel"),
+            key="admin_panel_button",
+            use_container_width=True,
+            on_click=lambda: st.session_state.update(admin_panel_open=True),
+        )
+    actions_col.button(
+        tr("Logout"),
+        key="logout_button",
+        use_container_width=True,
+        on_click=_logout,
+    )
+
+
+def _render_admin_panel():
+    """管理员后台：用户管理、全局任务、统计与平台设置。"""
+    with st.container(key="admin_panel"):
+        header_col, back_col = st.columns([4, 1])
+        header_col.title(tr("Admin Panel"))
+        if back_col.button(tr("Back to Workspace"), key="admin_back_button"):
+            st.session_state["admin_panel_open"] = False
+            st.rerun()
+
+        users_tab, tasks_tab, stats_tab, settings_tab = st.tabs(
+            [
+                tr("Admin Users Tab"),
+                tr("Admin Tasks Tab"),
+                tr("Admin Stats Tab"),
+                tr("Admin Settings Tab"),
+            ]
+        )
+        with users_tab:
+            _render_admin_users()
+        with tasks_tab:
+            _render_admin_tasks()
+        with stats_tab:
+            _render_admin_stats()
+        with settings_tab:
+            _render_admin_settings()
+
+
+@st.dialog(tr("Reset Password"))
+def _reset_password_dialog(user_id, username):
+    st.caption(f"{username} (id={user_id})")
+    new_password = st.text_input(
+        tr("New Password"), type="password", key="admin_new_password"
+    )
+    confirm_password = st.text_input(
+        tr("Confirm New Password"), type="password", key="admin_confirm_password"
+    )
+    if st.button(tr("Submit"), key="admin_reset_submit"):
+        if new_password != confirm_password:
+            st.error(tr("Password Mismatch"))
+        else:
+            try:
+                auth_service.reset_password(user_id, new_password)
+                st.success(tr("Password Reset Succeeded"))
+                st.rerun()
+            except auth_service.AuthError as exc:
+                st.error(str(exc))
+
+
+@st.dialog(tr("Create User"))
+def _create_user_dialog():
+    new_username = st.text_input(tr("Username"), key="admin_new_username")
+    new_password = st.text_input(
+        tr("Password"), type="password", key="admin_new_user_password"
+    )
+    if st.button(tr("Submit"), key="admin_create_user_submit"):
+        try:
+            user = auth_service.register_user(new_username, new_password)
+            st.success(tr("User Created").format(username=user.username))
+            st.rerun()
+        except auth_service.AuthError as exc:
+            st.error(str(exc))
+
+
+def _render_admin_users():
+    """用户管理：搜索、分页、创建、启停、角色、重置密码、删除。"""
+    search_col, create_col = st.columns([3, 1])
+    search = search_col.text_input(tr("Search Users"), key="admin_user_search")
+    if create_col.button(tr("Create User"), key="admin_create_user_button"):
+        _create_user_dialog()
+
+    page = st.session_state.get("admin_user_page", 1)
+    users, total = auth_service.list_users(page=page, page_size=10, search=search)
+    st.caption(tr("Total Users").format(total=total))
+    for user in users:
+        role_label = tr("Admin") if user.role == "admin" else tr("User Role")
+        status_label = tr("Active") if user.is_active else tr("Disabled")
+        with st.container(border=True, key=f"admin_user_row_{user.id}"):
+            info_col, role_col, status_col, toggle_col, reset_col, delete_col = (
+                st.columns([2.5, 1, 1, 1, 1.2, 1])
+            )
+            info_col.write(f"**{user.username}** (id={user.id})")
+            role_col.write(role_label)
+            status_col.write(status_label)
+            if toggle_col.button(
+                tr("Toggle Active"), key=f"admin_toggle_{user.id}"
+            ):
+                auth_service.set_user_active(user.id, not user.is_active)
+                st.rerun()
+            if reset_col.button(
+                tr("Reset Password"), key=f"admin_reset_{user.id}"
+            ):
+                _reset_password_dialog(user.id, user.username)
+            if delete_col.button(
+                tr("Delete User"), key=f"admin_delete_{user.id}"
+            ):
+                _delete_user_action(user)
+
+    if total > 10:
+        prev_col, page_col, next_col = st.columns([1, 2, 1])
+        if prev_col.button(tr("Previous Page"), key="admin_user_prev", disabled=page <= 1):
+            st.session_state["admin_user_page"] = max(1, page - 1)
+            st.rerun()
+        page_col.caption(f"{tr('Page')} {page}")
+        if next_col.button(
+            tr("Next Page"), key="admin_user_next", disabled=page * 10 >= total
+        ):
+            st.session_state["admin_user_page"] = page + 1
+            st.rerun()
+
+
+@st.dialog(tr("Delete User"))
+def _delete_user_dialog(user_id, username):
+    st.warning(tr("Delete User Warning").format(username=username))
+    if st.button(tr("Confirm Delete"), key="admin_delete_confirm"):
+        auth_service.delete_user(user_id)
+        _delete_user_tasks(user_id)
+        st.success(tr("User Deleted"))
+        st.rerun()
+
+
+def _delete_user_action(user):
+    _delete_user_dialog(user.id, user.username)
+
+
+def _delete_user_tasks(user_id):
+    """删除用户时清理其任务状态与任务目录。"""
+    try:
+        tasks, _ = sm.state.get_all_tasks(1, 1000, user_id=user_id)
+    except Exception as exc:
+        logger.warning(f"failed to list tasks for deleted user: {exc}")
+        return
+    tasks_root = os.path.abspath(utils.task_dir())
+    for task in tasks:
+        task_id = task.get("task_id", "")
+        if not task_id:
+            continue
+        try:
+            sm.state.delete_task(task_id)
+        except Exception as exc:
+            logger.warning(f"failed to delete task state: {task_id}, {exc}")
+        task_path = os.path.join(tasks_root, task_id)
+        if os.path.isdir(task_path):
+            shutil.rmtree(task_path, ignore_errors=True)
+
+
+def _render_admin_tasks():
+    """全局任务：所有用户的任务（含平台任务），支持按状态/用户筛选与删除。"""
+    filter_col, user_col = st.columns([2, 2])
+    status_filter = filter_col.selectbox(
+        tr("Task Status Filter"),
+        options=["all", "processing", "complete", "failed"],
+        key="admin_task_status_filter",
+        format_func=lambda value: {
+            "all": tr("All Tasks"),
+            "processing": tr("Processing"),
+            "complete": tr("Completed"),
+            "failed": tr("Failed"),
+        }[value],
+    )
+    users = auth_service.list_users(page=1, page_size=500)[0]
+    user_options = [0] + [u.id for u in users]
+    user_labels = {0: tr("All Users"), **{u.id: u.username for u in users}}
+    user_filter = user_col.selectbox(
+        tr("User Filter"),
+        options=user_options,
+        key="admin_task_user_filter",
+        format_func=lambda value: user_labels.get(value, str(value)),
+    )
+
+    tasks, total = sm.state.get_all_tasks(
+        1, 100, user_id=None if user_filter == 0 else user_filter
+    )
+    if status_filter != "all":
+        tasks = [
+            task
+            for task in tasks
+            if _task_state_filter_key(task) == status_filter
+        ]
+    st.caption(tr("Total Tasks").format(total=total))
+
+    username_by_id = user_labels
+    for task in tasks[:50]:
+        task_id = task.get("task_id", "")
+        owner_id = task.get("user_id")
+        owner_name = username_by_id.get(owner_id, tr("Platform Task"))
+        subject = (
+            task.get("video_subject")
+            or str(task.get("script", ""))[:40]
+            or task_id
+        )
+        state_text = _task_state_label(task.get("state"), False)
+        with st.container(border=True, key=f"admin_task_row_{task_id}"):
+            col1, col2, col3, col4 = st.columns([3, 1.2, 1.2, 1])
+            col1.write(f"**{subject}**")
+            col1.caption(f"{task_id} · {owner_name}")
+            col2.write(state_text)
+            col3.write(f"{int(task.get('progress', 0) or 0)}%")
+            if col4.button(tr("Delete"), key=f"admin_task_delete_{task_id}"):
+                task_path = os.path.join(utils.task_dir(), task_id)
+                if _delete_task(task_id, task_path, task.get("state")):
+                    st.rerun()
+        error = task.get("error")
+        if error:
+            st.caption(f"⚠️ {str(error)[:200]}")
+
+
+def _render_admin_stats():
+    """统计面板：用户数、任务量与任务状态分布。"""
+    user_count = auth_service.count_users()
+    try:
+        tasks, _ = sm.state.get_all_tasks(1, 100000)
+    except Exception:
+        tasks = []
+    total_tasks = len(tasks)
+    processing = sum(
+        1 for task in tasks if _task_state_filter_key(task) == "processing"
+    )
+    complete = sum(
+        1 for task in tasks if _task_state_filter_key(task) == "complete"
+    )
+    failed = sum(
+        1 for task in tasks if _task_state_filter_key(task) == "failed"
+    )
+
+    stat_cols = st.columns(4)
+    stat_cols[0].metric(tr("Total Users"), user_count)
+    stat_cols[1].metric(tr("Total Tasks"), total_tasks)
+    stat_cols[2].metric(tr("Completed"), complete)
+    stat_cols[3].metric(tr("Failed"), failed)
+    processing_col, _ = st.columns(2)
+    processing_col.metric(tr("Processing"), processing)
+
+    if total_tasks > 0:
+        st.caption(
+            tr("Success Rate").format(
+                rate=f"{complete / max(total_tasks, 1) * 100:.1f}%"
+            )
+        )
+
+
+def _render_admin_settings():
+    """平台设置：开放注册开关等。"""
+    st.subheader(tr("Platform Settings"))
+    open_registration = st.checkbox(
+        tr("Open Registration"),
+        value=db.is_open_registration(),
+        key="admin_open_registration",
+        help=tr("Open Registration Help"),
+    )
+    if st.button(tr("Save Settings"), key="admin_save_settings"):
+        db.set_setting(db.OPEN_REGISTRATION_KEY, "1" if open_registration else "0")
+        st.success(tr("Settings Saved"))
+        st.rerun()
+
+
 def _render_application():
-    """按固定顺序渲染顶部栏、弹窗、生成表单和任务结果。"""
+    """按固定顺序渲染登录页、顶部栏、弹窗、生成表单和任务结果。"""
+    user = st.session_state.get("current_user")
+    if user is None:
+        _render_login_page()
+        return
+
+    # 多用户：每个会话绑定自己的配置覆盖层。
+    _setup_user_config_override(user)
+
+    if user["role"] == "admin" and st.session_state.get("admin_panel_open", False):
+        _render_admin_panel()
+        return
+
     _render_top_bar()
 
     if st.session_state.get("settings_dialog_open", False):
@@ -4094,7 +4928,7 @@ def _render_application():
     audio_panel = panel[2]
     right_panel = panel[3]
 
-    params = VideoParams(video_subject="")
+    params = VideoParams(video_subject="待生成视频")
     params.match_materials_to_script = bool(
         st.session_state.get("match_materials_to_script", False)
     )
@@ -4115,10 +4949,11 @@ def _render_application():
         voice_mode,
     )
 
-    # 生成分支在启动后台线程前已经请求过保存。普通控件交互继续请求非阻塞保存；
-    # 如果后台任务正在使用配置，配置层会在任务结束时自动应用并落盘最新值。
+    # 生成分支在启动后台线程前已经保存过配置。这里再次保存既没有收益，还可能
+    # 与持有 runtime_config_lock 的长任务竞争，使当前 Streamlit 脚本一直阻塞
+    # 到视频完成，进而让日志 Fragment 无法运行。普通页面交互仍保留统一保存。
     if not generation_submitted:
-        _save_runtime_config()
+        config.save_config()
 
 
 _render_application()

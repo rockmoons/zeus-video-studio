@@ -137,31 +137,25 @@ def _extract_qwen_generation_text(response) -> str:
     return _normalize_text_response(text, "qwen")
 
 
-def _generate_response(prompt: str, app_config=None) -> str:
+def _generate_response(prompt: str) -> str:
     try:
-        # WebUI 在视频生成期间允许用户准备下一条文案。调用方可以传入提交瞬间
-        # 的配置快照，确保模型请求重试期间不会因为后台任务结束并应用新配置，
-        # 而切换到另一个 Provider、Base URL 或模型。
-        runtime_app_config = app_config if app_config is not None else config.app
         llm_provider = str(
-            runtime_app_config.get("llm_provider", DEFAULT_LLM_PROVIDER_ID)
+            config.app.get("llm_provider", DEFAULT_LLM_PROVIDER_ID)
         ).lower()
         provider = get_llm_provider(llm_provider)
         if provider is None:
             raise ValueError(f"{llm_provider}: unsupported llm provider")
 
         logger.info(f"llm provider: {llm_provider}")
-        api_key = runtime_app_config.get(provider.config_key("api_key"), "")
-        configured_model = runtime_app_config.get(provider.config_key("model_name"), "")
+        api_key = config.app.get(provider.config_key("api_key"), "")
+        configured_model = config.app.get(provider.config_key("model_name"), "")
         model_name = provider.resolve_model_name(configured_model)
         if configured_model and model_name != configured_model:
             logger.warning(
                 f"{llm_provider} model '{configured_model}' is deprecated, "
                 f"fallback to '{model_name}'"
             )
-        configured_base_url = runtime_app_config.get(
-            provider.config_key("base_url"), ""
-        )
+        configured_base_url = config.app.get(provider.config_key("base_url"), "")
         base_url = provider.resolve_base_url(configured_base_url)
         if configured_base_url and configured_base_url.strip().rstrip("/") in {
             url.rstrip("/") for url in provider.deprecated_base_urls
@@ -181,13 +175,13 @@ def _generate_response(prompt: str, app_config=None) -> str:
                 base_url = config.get_default_ollama_base_url()
 
         if adapter == "azure":
-            api_version = runtime_app_config.get(
+            api_version = config.app.get(
                 provider.config_key("api_version"), "2024-02-15-preview"
             )
 
         extra_values = {
             field.config_suffix: (
-                runtime_app_config.get(provider.config_key(field.config_suffix), "")
+                config.app.get(provider.config_key(field.config_suffix), "")
                 or field.default_value
             )
             for field in provider.extra_fields
@@ -217,9 +211,12 @@ def _generate_response(prompt: str, app_config=None) -> str:
             import dashscope
             from dashscope.api_entities.dashscope_response import GenerationResponse
 
-            dashscope.api_key = api_key
+            # 不用模块级全局 dashscope.api_key（多用户并发会互相覆盖 key），
+            # 改为每次调用显式传入，避免 A 的请求用 B 的 key 计费/鉴权失败。
             response = dashscope.Generation.call(
-                model=model_name, messages=[{"role": "user", "content": prompt}]
+                model=model_name,
+                messages=[{"role": "user", "content": prompt}],
+                api_key=api_key,
             )
             if response:
                 if isinstance(response, GenerationResponse):
@@ -405,16 +402,29 @@ def _generate_response(prompt: str, app_config=None) -> str:
         return f"Error: {_sanitize_error_message(e)}"
 
 
-def test_connection() -> tuple[bool, str, float]:
+def test_connection(provider: str | None = None) -> tuple[bool, str, float]:
     """
     使用当前 Provider 配置发起一次最小请求，验证实际生成链路是否可用。
+
+    provider 非空时临时切换到该 Provider 测试（测试当前线程配置覆盖层中
+    该 Provider 的 Key/Base URL/模型，不持久化任何改动）；为空时使用当前
+    已激活的 Provider。
 
     连接测试直接复用 `_generate_response()`，因此会覆盖 API Key、Base URL、
     模型名称和 Provider 专用字段，但不会进入脚本生成的重试逻辑，也不会发送
     用户的视频主题或文案。返回值依次为成功状态、错误信息和请求耗时。
     """
     started_at = perf_counter()
-    response = _generate_response(prompt="Reply with exactly: OK")
+    if provider:
+        # 临时切换 Provider 测试：只改当前线程的配置覆盖层，测完恢复。
+        previous = config.app.get("llm_provider", DEFAULT_LLM_PROVIDER_ID)
+        config.app["llm_provider"] = provider
+        try:
+            response = _generate_response(prompt="Reply with exactly: OK")
+        finally:
+            config.app["llm_provider"] = previous
+    else:
+        response = _generate_response(prompt="Reply with exactly: OK")
     elapsed = perf_counter() - started_at
 
     if not response:
@@ -504,7 +514,6 @@ def generate_script(
     paragraph_number: int = 1,
     video_script_prompt: str = "",
     custom_system_prompt: str = "",
-    app_config=None,
 ) -> str:
     paragraph_number = _normalize_script_paragraph_number(paragraph_number)
     video_script_prompt = _limit_script_text(
@@ -549,10 +558,7 @@ def generate_script(
 
     for i in range(_max_retries):
         try:
-            if app_config is None:
-                response = _generate_response(prompt=prompt)
-            else:
-                response = _generate_response(prompt=prompt, app_config=app_config)
+            response = _generate_response(prompt=prompt)
             if response:
                 final_script = format_response(response)
             else:
@@ -592,12 +598,156 @@ def _strip_code_fence(text: str) -> str:
     return t.strip()
 
 
+REWRITE_MODE_DEDUP = "dedup"
+REWRITE_MODE_SHORTEN = "shorten"
+REWRITE_MODE_EXPAND = "expand"
+REWRITE_MODE_STYLE = "style"
+REWRITE_MODE_QUOTES = "quotes"
+REWRITE_MODE_SPLIT = "split"
+REWRITE_MODES = (
+    REWRITE_MODE_DEDUP,
+    REWRITE_MODE_SHORTEN,
+    REWRITE_MODE_EXPAND,
+    REWRITE_MODE_STYLE,
+    REWRITE_MODE_QUOTES,
+    REWRITE_MODE_SPLIT,
+)
+REWRITE_MODE_LABELS = {
+    REWRITE_MODE_DEDUP: "去重改写",
+    REWRITE_MODE_SHORTEN: "缩写",
+    REWRITE_MODE_EXPAND: "扩写",
+    REWRITE_MODE_STYLE: "换风格",
+    REWRITE_MODE_QUOTES: "提取金句",
+    REWRITE_MODE_SPLIT: "拆条",
+}
+
+
+def _build_rewrite_prompt(
+    mode: str,
+    text: str,
+    target_duration: int = 60,
+    style: str = "",
+    split_count: int = 3,
+) -> str:
+    """构造抖音文案改写提示词（参考 dy-extract 的 6 种改写模式模板）。"""
+    if mode == REWRITE_MODE_DEDUP:
+        return (
+            "你是一个口播文案改写助手。请对以下从抖音视频提取的文案进行"
+            "去重改写，用于数字人口播视频配音：\n"
+            "- 保持原意不变，换用不同的表达方式、句式、词汇，避免与原文结构雷同\n"
+            "- 口语化、自然，适合配音朗读\n"
+            "- 长度与原文字数相近\n"
+            "- 直接输出改写后的文案，不要任何标题、解释或 markdown 符号\n\n"
+            f"原文：\n{text}\n\n改写："
+        )
+    if mode == REWRITE_MODE_SHORTEN:
+        target_desc = (
+            f"{target_duration} 秒" if target_duration > 0 else "尽可能短"
+        )
+        return (
+            f"你是一个文案精简助手。请将以下抖音视频文案缩写成约 {target_desc} "
+            "的口播版本：\n"
+            "- 保留核心信息和最精彩的表达\n"
+            "- 删除冗余、铺垫、重复内容\n"
+            "- 保持口语化，适合配音朗读\n"
+            "- 直接输出缩写后的文案，不要任何标题、解释或 markdown 符号\n\n"
+            f"原文：\n{text}\n\n缩写版："
+        )
+    if mode == REWRITE_MODE_EXPAND:
+        return (
+            "你是一个文案创作助手。请对以下抖音视频文案进行扩写：\n"
+            "- 补充更多细节、场景描写、情绪渲染\n"
+            "- 增加铺垫和转折，让叙事更丰满\n"
+            "- 保持原风格和口吻，适合配音朗读\n"
+            "- 长度扩展约 1.5-2 倍\n"
+            "- 直接输出扩写后的文案，不要任何标题、解释或 markdown 符号\n\n"
+            f"原文：\n{text}\n\n扩写版："
+        )
+    if mode == REWRITE_MODE_STYLE:
+        style_desc = style.strip() or "小红书种草"
+        return (
+            f"你是一个风格转换助手。请将以下抖音视频文案改写成"
+            f"「{style_desc}」风格，适合数字人口播配音：\n"
+            "- 保留原意，调整语气、句式与用词\n"
+            "- 直接输出改写后的文案，不要任何标题、解释或 markdown 符号\n\n"
+            f"原文：\n{text}\n\n{style_desc}版："
+        )
+    if mode == REWRITE_MODE_QUOTES:
+        return (
+            "你是一个内容提炼助手。请从以下抖音视频文案中提取 1-3 句最精彩、"
+            "最有冲击力的句子：\n"
+            "- 能单独作为标题或封面文案\n"
+            "- 有情绪张力或信息密度\n"
+            "- 每句不超过 50 字\n"
+            "- 优先提取反转、高潮、点睛之笔\n"
+            "- 每句一行直接输出，不要编号、标题或 markdown 符号\n\n"
+            f"原文：\n{text}\n\n金句："
+        )
+    # REWRITE_MODE_SPLIT
+    return (
+        f"你是一个内容拆分助手。请将以下抖音视频文案拆成 {split_count} 条独立的"
+        "短视频口播文案：\n"
+        "- 每条有独立主题，可单独成片\n"
+        "- 每条 30-60 秒的语速长度\n"
+        "- 每条有吸引人的开头\n"
+        "- 风格一致，适合配音朗读\n"
+        "- 每条之间用空行分隔直接输出，不要编号、标题或 markdown 符号\n\n"
+        f"原文：\n{text}\n"
+    )
+
+
+def rewrite_script(
+    text: str,
+    mode: str = REWRITE_MODE_DEDUP,
+    target_duration: int = 60,
+    style: str = "",
+    split_count: int = 3,
+) -> str:
+    """对抖音提取的文案做 AI 改写二创（6 种模式）。
+
+    失败返回 ``Error: ...`` 文本（与 generate_script 的约定一致），
+    API 层负责把它转成错误响应。
+    """
+    text = (text or "").strip()
+    if not text:
+        return "Error: 原文为空，无法改写"
+    if mode not in REWRITE_MODES:
+        return f"Error: 不支持的改写模式: {mode}"
+
+    prompt = _build_rewrite_prompt(
+        mode=mode,
+        text=text,
+        target_duration=target_duration,
+        style=style,
+        split_count=split_count,
+    )
+    logger.info(
+        f"rewriting douyin script, mode={mode}, text_len={len(text)}, "
+        f"target_duration={target_duration}, style={style or '-'}, split_count={split_count}"
+    )
+    final_script = ""
+    for i in range(_max_retries):
+        try:
+            response = _generate_response(prompt=prompt)
+            if response:
+                final_script = _strip_code_fence(response).strip()
+        except Exception as e:
+            logger.error(f"failed to rewrite script: {e}")
+        if final_script:
+            break
+        if i < _max_retries:
+            logger.warning(f"failed to rewrite script, trying again... {i + 1}")
+    if not final_script:
+        logger.error("failed to rewrite douyin script after all retries")
+        return "Error: 改写失败，请检查大模型配置或稍后重试"
+    return final_script
+
+
 def generate_terms(
     video_subject: str,
     video_script: str,
     amount: int = 5,
     match_script_order: bool = False,
-    app_config=None,
 ) -> List[str]:
     if match_script_order:
         goal = (
@@ -660,10 +810,7 @@ Please note that you must use English for generating video search terms; Chinese
     response = ""
     for i in range(_max_retries):
         try:
-            if app_config is None:
-                response = _generate_response(prompt)
-            else:
-                response = _generate_response(prompt, app_config=app_config)
+            response = _generate_response(prompt)
             if response.startswith("Error: "):
                 # generate_terms 的公开返回类型是 List[str]。如果把 Provider 的
                 # 错误文案原样返回，下游只做空值判断时会把非空字符串误认为成功，
@@ -974,3 +1121,54 @@ if __name__ == "__main__":
     )
     print("######################")
     print(search_terms)
+
+
+# ---------------------------------------------------------------------------
+# 封面提示词生成（AI 封面）
+# ---------------------------------------------------------------------------
+
+# 封面风格预设：名称 -> 提示词风格描述（融入自动提示词）
+COVER_STYLES = {
+    "科技极简": "深色科技感背景，金色或冷蓝色线条装饰，现代极简构图，大量留白",
+    "温暖治愈": "柔和暖色调，自然光线，温馨治愈的氛围，奶油色与浅金色搭配",
+    "国风雅致": "水墨或淡彩国风，留白意境，典雅配色，传统美学构图",
+    "商务大气": "大气稳重的商务质感，深蓝/黑金配色，专业感强，清晰层级",
+    "赛博霓虹": "赛博朋克霓虹光效，高饱和对比，未来感强，光影层次丰富",
+}
+
+MAX_COVER_PROMPT_LENGTH = 1000
+
+
+def generate_cover_prompt(video_subject: str, video_script: str = "", style: str = "") -> str:
+    """根据视频主题/文案生成封面提示词（结构化中文，用户可编辑）。
+
+    失败时返回基础提示词（不抛异常），保证前端始终有可用内容。
+    """
+    subject = str(video_subject or "").strip()[:80] or "短视频"
+    # 标题文字：主题截断到 12 字（GPT Image 渲染中文标题过长会乱码）
+    title = subject[:12]
+    style_desc = COVER_STYLES.get(style, COVER_STYLES["科技极简"])
+    prompt = (
+        "生成一张短视频封面图。构图要求：主体居中，画面有层次感和呼吸感，"
+        f"风格：{style_desc}。"
+        f"封面标题文字（醒目、居中偏上，中文）：{title}。"
+        "画面内容围绕主题展开，不出现与主题无关的元素，"
+        "整体质感高级，适合作为短视频平台封面。"
+    )
+    try:
+        response = _generate_response(
+            "你是短视频封面设计专家。根据视频主题生成一段封面图片提示词（中文，"
+            "描述画面主体、场景、色调、构图、标题文字排版，120 字以内，直接输出提示词本体）：\n"
+            f"视频主题：{subject}\n"
+            f"文案摘录：{str(video_script or '')[:200]}\n"
+            f"目标风格：{style_desc}"
+        )
+        if isinstance(response, str) and response.strip() and "Error: " not in response:
+            result = response.strip()
+            # 确保提示词里带标题文字（LLM 输出可能遗漏）
+            if title and "标题" not in result:
+                result = f"{result} 封面标题文字（中文）：{title}。"
+            return result[:MAX_COVER_PROMPT_LENGTH]
+    except Exception as e:  # noqa: BLE001 - 提示词生成失败降级
+        logger.warning(f"failed to generate cover prompt: {e}")
+    return prompt[:MAX_COVER_PROMPT_LENGTH]

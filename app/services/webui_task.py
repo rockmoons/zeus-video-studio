@@ -1,4 +1,7 @@
+import json
+import os
 import threading
+import time
 from collections import deque
 
 from loguru import logger
@@ -10,11 +13,42 @@ from app.models.schema import VideoParams
 from app.services import state as sm
 from app.services import task as tm
 from app.utils.logging_utils import format_log_record
+from app.utils import utils
+
+_TASK_OWNER_FILE = "owner.json"
 
 
+def _write_task_owner(task_id: str, user_id: int | None) -> None:
+    """在任务目录写入归属标记，供进程重启后磁盘历史任务按用户过滤。"""
+    if user_id is None:
+        return
+    try:
+        task_dir = utils.task_dir(task_id)
+        os.makedirs(task_dir, exist_ok=True)
+        with open(
+            os.path.join(task_dir, _TASK_OWNER_FILE), "w", encoding="utf-8"
+        ) as owner_file:
+            json.dump({"user_id": user_id}, owner_file)
+    except OSError as exc:
+        logger.warning(
+            f"failed to write task owner file, task_id={task_id}, error={exc}"
+        )
+
+
+def read_task_owner(task_id: str) -> int | None:
+    """读取任务目录的归属标记；无标记返回 None（平台任务）。"""
+    try:
+        owner_path = os.path.join(utils.task_dir(task_id), _TASK_OWNER_FILE)
+        with open(owner_path, encoding="utf-8") as owner_file:
+            payload = json.load(owner_file)
+        return int(payload["user_id"])
+    except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
+        return None
 # WebUI 的配置保存在进程级全局字典中。原来的同步实现会在完整生成期间持有
 # runtime_config_lock，因此不同浏览器会话实际上也是串行执行。这里把并发数固定
 # 为 1，既延续原有配置一致性，也避免多个线程只是在配置锁外无意义地等待。
+# 多用户模式下，每个任务还会绑定提交时的用户配置快照（_run_generation 线程
+# 内设置 override），不同用户的任务即使并发也不会互相污染配置。
 _task_manager = InMemoryTaskManager(
     max_concurrent_tasks=1,
     max_queued_tasks=max(1, int(config.app.get("max_queued_tasks", 100))),
@@ -54,6 +88,8 @@ def _run_generation(
     params: VideoParams,
     capture_logs: bool,
     voice_preview: dict | None = None,
+    user_id: int | None = None,
+    user_config: dict | None = None,
 ) -> dict:
     """
     在后台线程中执行现有视频流水线。
@@ -61,9 +97,14 @@ def _run_generation(
     Loguru 的 sink 是进程级资源，因此必须按当前工作线程过滤。否则同时运行的
     API 任务或其它页面日志会混入当前任务。页面只读取普通列表快照，不会从后台
     线程访问 Streamlit session_state，从根源上避免刷新时的 delta 路径错乱。
+
+    多用户：任务执行期间把提交时的用户配置快照设为线程覆盖层，让服务层的
+    config.app 读取全部落到该用户配置，结束后恢复。
     """
     log_handler_id = None
     worker_thread_id = threading.get_ident()
+    if user_config is not None:
+        config.set_user_config_override(user_config, user_id=user_id)
     try:
         if capture_logs:
             log_handler_id = logger.add(
@@ -107,6 +148,7 @@ def _run_generation(
         )
         return failure
     finally:
+        config.clear_user_config_override()
         if log_handler_id is not None:
             try:
                 logger.remove(log_handler_id)
@@ -121,6 +163,8 @@ def submit_generation(
     params: VideoParams,
     capture_logs: bool = True,
     voice_preview: dict | None = None,
+    user_id: int | None = None,
+    user_config: dict | None = None,
 ) -> None:
     """
     登记并提交 WebUI 视频生成任务，调用后立即返回。
@@ -132,12 +176,19 @@ def submit_generation(
     # 预览载荷只包含不可变音频路径、参数快照和只读字幕时间轴。复制外层字典，
     # 避免页面后续 rerun 替换缓存字段时影响已经提交到后台队列的任务。
     voice_preview_snapshot = dict(voice_preview) if voice_preview else None
+    # 用户配置快照：后台线程不能依赖主线程的 session_state，提交时固化。
+    user_config_snapshot = dict(user_config) if user_config else None
     sm.state.update_task(
         task_id,
         state=const.TASK_STATE_PROCESSING,
         progress=0,
         video_subject=task_params.video_subject or task_params.video_script or task_id,
+        user_id=user_id,
+        # 与 API 创建任务一致记录创建时间：混合部署下 WebUI 任务
+        # 在作品页按 created_at 倒序时排到正确位置。
+        created_at=time.time(),
     )
+    _write_task_owner(task_id, user_id)
     try:
         _task_manager.add_task(
             _run_generation,
@@ -145,6 +196,8 @@ def submit_generation(
             params=task_params,
             capture_logs=capture_logs,
             voice_preview=voice_preview_snapshot,
+            user_id=user_id,
+            user_config=user_config_snapshot,
         )
     except Exception as exc:
         # 调度失败与流水线失败一样必须成为可查询状态，避免任务管理器永久显示

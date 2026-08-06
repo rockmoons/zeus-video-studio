@@ -31,9 +31,9 @@ class TestSubtitleService(unittest.TestCase):
         self.assertLess(subtitle.similarity("hello", "world"), 0.5)
 
     def test_create_returns_empty_when_whisper_is_unavailable(self):
-        """可选 Whisper 依赖未安装时应跳过，而不是在任务线程中抛异常。"""
+        """可选 Whisper 依赖未安装时应返回失败，而不是在任务线程中抛异常。"""
         with patch.object(subtitle, "WhisperModel", None):
-            self.assertEqual(subtitle.create("audio.mp3"), "")
+            self.assertFalse(subtitle.create("audio.mp3"))
 
     def test_create_returns_none_when_whisper_model_cannot_load(self):
         """模型下载或初始化失败时必须返回失败结果，并允许任务层更新状态。"""
@@ -42,7 +42,7 @@ class TestSubtitleService(unittest.TestCase):
             "WhisperModel",
             side_effect=RuntimeError("model unavailable"),
         ):
-            self.assertIsNone(subtitle.create("audio.mp3"))
+            self.assertFalse(subtitle.create("audio.mp3"))
 
     def test_create_writes_punctuated_and_trailing_segments(self):
         """

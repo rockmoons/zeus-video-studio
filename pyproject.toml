@@ -34,6 +34,13 @@ dependencies = [
     "audioop-lts==0.2.2; python_version >= '3.13'",
     "litellm==1.86.2",
     "google-genai==2.11.0",
+    # 短视频平台自动发布（本地浏览器引擎 social-auto-upload）
+    "patchright==1.59.1",
+    "qrcode==8.2",
+    "segno",
+    "opencv-python",
+    "apscheduler",
+    "xhs==0.2.13",
 ]
 
 [project.optional-dependencies]

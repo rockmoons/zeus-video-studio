@@ -58,9 +58,21 @@ class TaskManager:
         thread.start()
 
     def run_task(self, func: Callable, *args: Any, **kwargs: Any):
+        # API 任务线程继承提交时的用户配置快照（与 WebUI 行为对齐）：
+        # 服务层 config.app 读取全部落到该用户配置，结束后清理。
+        user_config = kwargs.pop("_user_config", None)
+        user_id = kwargs.pop("_user_id", None)
+        if user_config is not None:
+            from app.config import config
+
+            config.set_user_config_override(user_config, user_id=user_id)
         try:
             func(*args, **kwargs)  # call the function here, passing *args and **kwargs.
         finally:
+            if user_config is not None:
+                from app.config import config
+
+                config.clear_user_config_override()
             self.task_done()
 
     def check_queue(self):

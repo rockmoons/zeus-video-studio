@@ -82,6 +82,12 @@ def test_tts_provider_inputs_render_the_standardized_labels():
     ):
         app = AppTest.from_file(str(WEBUI_MAIN), default_timeout=30)
         app.session_state["ui_language"] = "zh"
+        # 多用户体系：注入已登录会话（WebUI 现在要求登录后才渲染主界面）。
+        app.session_state["current_user"] = {
+            "id": 1,
+            "username": "admin",
+            "role": "admin",
+        }
         app.run()
 
         for provider, (widget_key, label_key) in TTS_PROVIDER_WIDGETS.items():

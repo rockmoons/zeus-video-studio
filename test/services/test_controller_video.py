@@ -6,7 +6,7 @@ import unittest
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 from app.config import config
 from app.controllers.manager.base_manager import TaskQueueFullError
@@ -123,31 +123,47 @@ class TestVideoControllerHelpers(unittest.TestCase):
 class TestVideoControllerTasks(unittest.TestCase):
     @staticmethod
     def _request():
-        return SimpleNamespace(headers={"x-task-id": "request-123"})
+        # 任务归属校验生效后：无主（平台）任务仅管理员可见。
+        # 测试直接调用 controller（不经过 FastAPI 依赖注入），
+        # 统一以管理员身份访问，归属检查对 admin 放行。
+        user = SimpleNamespace(id=1, role="admin")
+        return SimpleNamespace(
+            headers={"x-task-id": "request-123"},
+            state=SimpleNamespace(user=user),
+        )
 
     def test_create_task_queues_requested_pipeline_stage(self):
         """创建任务应持久化初始状态，并把原请求模型与停止阶段交给队列。"""
         body = MagicMock()
         body.model_dump.return_value = {"video_subject": "Coffee"}
 
-        with (
-            patch.object(video_controller.utils, "get_uuid", return_value="task-123"),
-            patch.object(video_controller.sm.state, "update_task") as update_task,
-            patch.object(video_controller.task_manager, "add_task") as add_task,
-        ):
-            response = video_controller.create_task(
-                self._request(), body, stop_at="audio"
-            )
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                patch.object(video_controller.utils, "get_uuid", return_value="task-123"),
+                patch.object(video_controller.utils, "task_dir", return_value=tmp),
+                patch.object(video_controller.sm.state, "update_task") as update_task,
+                patch.object(video_controller.task_manager, "add_task") as add_task,
+            ):
+                response = video_controller.create_task(
+                    self._request(), body, stop_at="audio"
+                )
 
         self.assertEqual(response["status"], 200)
         self.assertEqual(response["data"]["task_id"], "task-123")
         self.assertEqual(response["data"]["request_id"], "request-123")
-        update_task.assert_called_once_with("task-123")
+        update_task.assert_called_once_with(
+            "task-123",
+            user_id=1,
+            params={"video_subject": "Coffee"},
+            created_at=ANY,
+        )
         add_task.assert_called_once_with(
             video_controller.tm.start,
             task_id="task-123",
             params=body,
             stop_at="audio",
+            _user_config=ANY,
+            _user_id=1,
         )
 
     def test_create_task_removes_state_when_queue_is_full(self):
@@ -248,7 +264,12 @@ class TestVideoControllerTasks(unittest.TestCase):
                 self._request(), task_id="failed-task", query=MagicMock()
             )
 
-        self.assertEqual(response["data"], failed_task)
+        # 任务查询响应会附加短视频平台发布摘要（无记录时为空列表）。
+        self.assertEqual(
+            {k: v for k, v in response["data"].items() if k != "publish_summary"},
+            failed_task,
+        )
+        self.assertEqual(response["data"]["publish_summary"], [])
 
     def test_task_query_schema_documents_success_and_failure_states(self):
         """OpenAPI 模型示例必须覆盖发布成功和生成失败两种状态。"""
@@ -348,26 +369,37 @@ class TestVideoControllerFiles(unittest.TestCase):
         headers = {"x-task-id": "request-123"}
         if range_header is not None:
             headers["Range"] = range_header
-        return SimpleNamespace(headers=headers)
+        # 同 TestVideoControllerTasks：以管理员身份访问，通过归属校验。
+        user = SimpleNamespace(id=1, role="admin")
+        return SimpleNamespace(
+            headers=headers,
+            state=SimpleNamespace(user=user),
+        )
 
     def test_upload_video_material_validates_complete_extension(self):
-        """大写合法扩展名应接受，无点号伪扩展名应拒绝。"""
+        """大写合法扩展名应接受，无点号伪扩展名应拒绝；内容需匹配魔数。"""
         with tempfile.TemporaryDirectory() as temp_dir:
+            # 合法 mov：文件头带 ftyp/qt 魔数（安全加固：内容兜底校验）
+            mov_content = b"\x00\x00\x00\x18ftypqt  \x00\x00\x00\x00video"
             upload = SimpleNamespace(
                 filename=r"C:\videos\clip.MOV",
-                file=BytesIO(b"video"),
+                file=BytesIO(mov_content),
             )
             with patch.object(
                 video_controller.utils,
                 "storage_dir",
                 return_value=temp_dir,
+            ), patch.object(
+                video_controller.utils, "get_uuid", return_value="abc123"
             ):
                 response = video_controller.upload_video_material_file(
                     self._request(), upload
                 )
 
-            self.assertEqual(response["data"]["file"], "clip.MOV")
-            self.assertEqual(Path(temp_dir, "clip.MOV").read_bytes(), b"video")
+            # 保存采用随机文件名（防同名覆盖），保留原扩展名
+            saved_name = response["data"]["file"]
+            self.assertTrue(saved_name.endswith(".mov"))
+            self.assertEqual(Path(temp_dir, saved_name).read_bytes(), mov_content)
 
             invalid_upload = SimpleNamespace(
                 filename="photojpg",
@@ -376,6 +408,17 @@ class TestVideoControllerFiles(unittest.TestCase):
             with self.assertRaises(HttpException) as raised:
                 video_controller.upload_video_material_file(
                     self._request(), invalid_upload
+                )
+            self.assertEqual(raised.exception.status_code, 400)
+
+            # 改名绕过：扩展名合法但内容不是视频 → 魔数校验拒绝
+            spoof_upload = SimpleNamespace(
+                filename="fake.mp4",
+                file=BytesIO(b"this is not a video at all"),
+            )
+            with self.assertRaises(HttpException) as raised:
+                video_controller.upload_video_material_file(
+                    self._request(), spoof_upload
                 )
             self.assertEqual(raised.exception.status_code, 400)
 
@@ -391,6 +434,10 @@ class TestVideoControllerFiles(unittest.TestCase):
                 video_controller.utils,
                 "task_dir",
                 return_value=temp_dir,
+            ), patch.object(
+                video_controller.sm.state,
+                "get_task",
+                return_value={"task_id": "clip.mp4", "user_id": 1},
             ):
                 response = asyncio.run(
                     video_controller.stream_video(
@@ -413,6 +460,10 @@ class TestVideoControllerFiles(unittest.TestCase):
                 video_controller.utils,
                 "task_dir",
                 return_value=temp_dir,
+            ), patch.object(
+                video_controller.sm.state,
+                "get_task",
+                return_value={"task_id": "final-1.mp4", "user_id": 1},
             ):
                 response = asyncio.run(
                     video_controller.download_video(

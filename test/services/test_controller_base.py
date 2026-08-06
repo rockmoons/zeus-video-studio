@@ -36,13 +36,16 @@ class TestControllerAuthentication(unittest.TestCase):
         self.assertEqual(len(generated), 36)
         self.assertEqual(generated.count("-"), 4)
 
-    def test_verify_token_accepts_matching_key(self):
-        """配置了 API Key 时，相同请求头必须正常通过鉴权。"""
+    def test_verify_token_rejects_x_api_key(self):
+        """安全加固：x-api-key 平台静态 key 兼容已移除——即使 config.toml
+        配置了 [app] api_key，x-api-key 请求头也不再放行。"""
         config.app["api_key"] = "secret"
 
-        result = base.verify_token(self._request({"x-api-key": "secret"}))
+        with self.assertRaises(HttpException) as raised:
+            base.verify_token(self._request({"x-api-key": "secret"}))
 
-        self.assertIsNone(result)
+        self.assertEqual(raised.exception.status_code, 401)
+        self.assertIn("invalid token", raised.exception.message)
 
     def test_verify_token_rejects_missing_or_wrong_key(self):
         """

@@ -1,10 +1,13 @@
 import ast
 import copy
+import json
+import os
 import threading
 from abc import ABC, abstractmethod
 
 from app.config import config
 from app.models import const
+from app.utils import utils
 
 
 _PATCH_EXISTING_TASK_SCRIPT = """
@@ -20,6 +23,15 @@ return 1
 """
 
 
+def _created_at_sort_key(task: dict) -> float:
+    """任务按 created_at 倒序排序的健壮 key：缺失/非法时间戳排最后。"""
+    created = task.get("created_at")
+    try:
+        return float(created)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 # Base class for state management
 class BaseState(ABC):
     @abstractmethod
@@ -31,7 +43,7 @@ class BaseState(ABC):
         pass
 
     @abstractmethod
-    def get_all_tasks(self, page: int, page_size: int):
+    def get_all_tasks(self, page: int, page_size: int, user_id: int | None = None):
         pass
 
     @abstractmethod
@@ -45,12 +57,111 @@ class MemoryState(BaseState):
     def __init__(self):
         self._tasks = {}
         self._lock = threading.RLock()
+        self._restore_from_disk()
 
-    def get_all_tasks(self, page: int, page_size: int):
+    def _restore_from_disk(self):
+        """
+        启动时扫描任务目录，把有完整产物（script.json + 成片）的任务恢复为
+        已完成记录。任务状态保存在内存中，进程重启会丢失；成片与脚本文件
+        仍在磁盘上，恢复后作品页不丢数据。恢复失败只记告警，不影响启动。
+        """
+        try:
+            tasks_root = utils.task_dir()
+            if not os.path.isdir(tasks_root):
+                return
+            for entry in os.listdir(tasks_root):
+                task_dir = os.path.join(tasks_root, entry)
+                if not os.path.isdir(task_dir) or not os.path.isdir(task_dir):
+                    continue
+                try:
+                    script_file = os.path.join(task_dir, "script.json")
+                    if not os.path.exists(script_file):
+                        continue
+                    with open(script_file, "r", encoding="utf-8") as f:
+                        script_data = json.load(f)
+                    params = script_data.get("params") or {}
+                    if not isinstance(params, dict):
+                        continue
+
+                    # 找成片：final-*.mp4（按序号）> combined-*.mp4。
+                    # digital-human-1.mp4 是 hifly 生成中间产物：失败/中断的
+                    # 任务也可能已下载它，不能据此恢复为"已完成"。
+                    videos = sorted(
+                        [f for f in os.listdir(task_dir) if f.startswith("final-") and f.endswith(".mp4")]
+                    ) or sorted(
+                        [f for f in os.listdir(task_dir) if f.startswith("combined-") and f.endswith(".mp4")]
+                    )
+                    if not videos:
+                        continue
+                    # 与正常运行的任务保持一致：产物存绝对路径，API 层再转 URL
+                    video_abs = [os.path.join(task_dir, f) for f in videos]
+
+                    cover = "cover.jpg" if os.path.exists(
+                        os.path.join(task_dir, "cover.jpg")
+                    ) else None
+                    if cover is None:
+                        # 补生成封面；失败不影响任务恢复
+                        if utils.generate_video_cover(
+                            os.path.join(task_dir, videos[0]),
+                            os.path.join(task_dir, "cover.jpg"),
+                        ):
+                            cover = "cover.jpg"
+
+                    restored = {
+                        "task_id": entry,
+                        "state": const.TASK_STATE_COMPLETE,
+                        "progress": 100,
+                        "params": params,
+                        "videos": video_abs,
+                        "script": script_data.get("script", ""),
+                        "cover": os.path.join(task_dir, cover) if cover else None,
+                        "created_at": os.path.getmtime(script_file),
+                        "restored": True,
+                    }
+                    if os.path.exists(os.path.join(task_dir, "audio.mp3")):
+                        restored["audio_file"] = os.path.join(task_dir, "audio.mp3")
+                    if os.path.exists(os.path.join(task_dir, "subtitle.srt")):
+                        restored["subtitle_path"] = os.path.join(task_dir, "subtitle.srt")
+                    # 还原任务归属：WebUI 与 API 创建任务都会写 owner.json，
+                    # 恢复时带上 user_id，避免重启后普通用户历史任务消失、
+                    # 或恢复任务变成可被任意用户删除的无主任务。
+                    owner_path = os.path.join(task_dir, "owner.json")
+                    if os.path.isfile(owner_path):
+                        try:
+                            with open(owner_path, encoding="utf-8") as owner_file:
+                                owner_data = json.load(owner_file)
+                            owner_id = int(owner_data.get("user_id"))
+                            if owner_id is not None:
+                                restored["user_id"] = owner_id
+                        except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
+                            pass
+                    self._tasks[entry] = restored
+                except Exception as exc:
+                    from loguru import logger
+
+                    logger.warning(
+                        f"skip restoring task dir {entry}: {str(exc)}"
+                    )
+        except Exception as exc:
+            from loguru import logger
+
+            logger.warning(f"task restore scan failed: {str(exc)}")
+
+    def get_all_tasks(self, page: int, page_size: int, user_id: int | None = None):
         start = (page - 1) * page_size
         end = start + page_size
         with self._lock:
-            tasks = [copy.deepcopy(task) for task in self._tasks.values()]
+            if user_id is not None:
+                tasks = [
+                    copy.deepcopy(task)
+                    for task in self._tasks.values()
+                    if task.get("user_id") == user_id
+                ]
+            else:
+                tasks = [copy.deepcopy(task) for task in self._tasks.values()]
+            # 最新的任务排最前：作品页/最近作品默认展示最近生成的内容。
+            # 有 created_at 的按时间倒序；历史任务（无时间戳）排末尾。
+            tasks.sort(key=lambda t: t.get("created_at") or 0, reverse=True)
             total = len(tasks)
         return tasks[start:end], total
 
@@ -66,12 +177,26 @@ class MemoryState(BaseState):
             progress = 100
 
         with self._lock:
-            self._tasks[task_id] = {
+            existing = self._tasks.get(task_id)
+            if existing is not None:
+                # 任务创建时已经记录归属，后续阶段更新不得覆盖或丢失 user_id；
+                # 无归属的平台任务不额外写入 None 字段，保持状态记录简洁。
+                existing_user_id = existing.get("user_id")
+                if existing_user_id is not None:
+                    kwargs.setdefault("user_id", existing_user_id)
+            # 合并更新：只覆盖本次传入的字段，保留 params 等既有字段。
+            # 之前这里是整体替换，任何一次阶段更新都会丢掉 params（标题等），
+            # 导致作品页/最近作品取不到 video_subject。
+            patch = {
                 "task_id": task_id,
                 "state": state,
                 "progress": progress,
                 **kwargs,
             }
+            if existing is not None:
+                existing.update(patch)
+            else:
+                self._tasks[task_id] = patch
 
     def get_task(self, task_id: str):
         with self._lock:
@@ -100,7 +225,7 @@ class RedisState(BaseState):
     Redis-backed task state.
 
     Trust boundary: Redis is expected to be private to this application. Task
-    values are written by MoneyPrinterTurbo and converted back from strings for
+    values are written by Zeus and converted back from strings for
     compatibility with existing state records. Do not expose this Redis database
     to untrusted writers without replacing deserialization with a stricter
     schema-based format.
@@ -111,7 +236,7 @@ class RedisState(BaseState):
 
         self._redis = redis.StrictRedis(host=host, port=port, db=db, password=password)
 
-    def get_all_tasks(self, page: int, page_size: int):
+    def get_all_tasks(self, page: int, page_size: int, user_id: int | None = None):
         start = (page - 1) * page_size
         end = start + page_size
         tasks = []
@@ -142,12 +267,17 @@ class RedisState(BaseState):
                         k.decode("utf-8"): self._convert_to_original_type(v)
                         for k, v in task_data.items()
                     }
+                    if user_id is not None and task.get("user_id") != user_id:
+                        continue
                     tasks.append(task)
 
             # 即使当前页已经取满，也要继续 SCAN 到 cursor=0，
             # 因为调用方需要准确 total 来渲染分页信息。
             if cursor == 0:
                 break
+
+        # 与 MemoryState 保持一致：最新的任务排最前（created_at 倒序）。
+        tasks.sort(key=_created_at_sort_key, reverse=True)
         return tasks, total
 
     def update_task(

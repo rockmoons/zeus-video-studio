@@ -1,6 +1,7 @@
 import math
 import os
 import re
+import shutil
 import socket
 import threading
 import time
@@ -17,6 +18,7 @@ from app.models.schema import VideoConcatMode, VideoParams
 from app.services import bgm as bgm_service
 from app.services import (
     elevenlabs_music,
+    hifly,
     llm,
     material,
     sonilo,
@@ -103,10 +105,23 @@ def is_task_busy(task: dict | None) -> bool:
     # 视频生成和跨平台发布都可能继续读取任务目录。统一视为忙碌状态，
     # 可以避免 API 与 WebUI 分别维护规则后出现一个允许删除、另一个禁止
     # 删除的不一致行为。
-    return (
+    if (
         state == const.TASK_STATE_PROCESSING
         or task.get("cross_post_state") in _ACTIVE_CROSS_POST_STATES
-    )
+    ):
+        return True
+
+    # 短视频平台发布（本地引擎）：任务下仍有 pending/running 的发布记录时
+    # 禁止删除，避免发布线程引用已删除的视频文件。
+    task_id = task.get("task_id") or task.get("id")
+    if task_id:
+        try:
+            from app.services.publish import store
+            if store.active_record_ids_for_task(str(task_id)):
+                return True
+        except Exception:
+            pass
+    return False
 
 
 def _register_cross_post_future(task_id: str, future: Future) -> None:
@@ -255,6 +270,13 @@ def _mark_task_failed(task_id: str, stage: str, error: str) -> dict:
         "failed_stage": stage,
         "error": message,
     }
+    if existing_task is None:
+        # 任务已被删除（队列回滚/用户手动删除）：不再重建失败记录，
+        # 仅保持返回值契约，调用方照常按失败处理。
+        logger.warning(
+            f"task already deleted, skip failure update, task_id: {task_id}"
+        )
+        return failure
     sm.state.update_task(
         task_id,
         state=failure["state"],
@@ -505,11 +527,16 @@ def generate_audio(task_id, params, video_script, voice_preview=None):
             return None, None, None
         return custom_audio_file, audio_duration, None
 
-def generate_subtitle(task_id, params, video_script, sub_maker, audio_file):
+def generate_subtitle(
+    task_id, params, video_script, sub_maker, audio_file, force_whisper=False
+):
     '''
     Generate subtitle for the video script.
     If subtitle generation is disabled or no subtitle maker is provided, it will return an empty string.
     Otherwise, it will generate the subtitle using the specified provider.
+    force_whisper: 强制使用 Whisper 从音频文件转写。数字人文本驱动没有本地 TTS
+        的 sub_maker 时间轴，edge 等基于 TTS 时间轴的提供方必然失败，
+        这种场景必须走 Whisper，与 subtitle_provider 配置无关。
     Returns:
         - subtitle_path: path to the generated subtitle file
     '''
@@ -521,11 +548,13 @@ def generate_subtitle(task_id, params, video_script, sub_maker, audio_file):
     subtitle_provider = config.app.get("subtitle_provider", "edge").strip().lower()
     logger.info(f"\n\n## generating subtitle, provider: {subtitle_provider}")
 
-    if not subtitle_provider:
+    if not subtitle_provider and not force_whisper:
+        # force_whisper 由数字人文本驱动调用：本地字幕链路必须走 Whisper，
+        # 即使配置里 subtitle_provider 为空也不能提前返回。
         logger.info("subtitle provider is empty, skip subtitle generation")
         return ""
 
-    if sub_maker is None and subtitle_provider != "whisper":
+    if sub_maker is None and subtitle_provider != "whisper" and not force_whisper:
         # 自定义音频不会经过 TTS，因此没有 Edge/Azure 等 TTS 返回的
         # sub_maker 时间轴。只有 Whisper 可以直接从音频文件转写字幕；
         # 其他字幕提供方继续保持原有行为，避免生成错误的空时间轴。
@@ -535,7 +564,7 @@ def generate_subtitle(task_id, params, video_script, sub_maker, audio_file):
         )
         return ""
 
-    if subtitle_provider == "edge":
+    if subtitle_provider == "edge" and not force_whisper:
         voice.create_subtitle(
             text=video_script, sub_maker=sub_maker, subtitle_file=subtitle_path
         )
@@ -550,8 +579,15 @@ def generate_subtitle(task_id, params, video_script, sub_maker, audio_file):
             )
             return ""
 
-    if subtitle_provider == "whisper":
-        subtitle.create(audio_file=audio_file, subtitle_file=subtitle_path)
+    if force_whisper or subtitle_provider == "whisper":
+        created = subtitle.create(audio_file=audio_file, subtitle_file=subtitle_path)
+        if not created:
+            # 模型加载失败/不可用时直接放弃字幕：不能继续走 correct()，
+            # 否则会把脚本行写成 0 时间轴的伪字幕，用户看到"成功但全空"。
+            logger.warning(
+                "whisper transcription unavailable, skip subtitle generation"
+            )
+            return ""
         logger.info("\n\n## correcting subtitle")
         subtitle.correct(subtitle_file=subtitle_path, video_script=video_script)
 
@@ -563,7 +599,7 @@ def generate_subtitle(task_id, params, video_script, sub_maker, audio_file):
     return subtitle_path
 
 
-def get_video_materials(task_id, params, video_terms, audio_duration):
+def get_video_materials(task_id, params, video_terms, audio_duration, audio_file=""):
     if params.video_source == "local":
         logger.info("\n\n## preprocess local materials")
         materials = video.preprocess_video(
@@ -577,6 +613,64 @@ def get_video_materials(task_id, params, video_terms, audio_duration):
             )
             return None
         return [material_info.url for material_info in materials]
+    elif params.video_source == "hifly":
+        # 数字人模式：素材环节替换为调用 hifly 生成口播视频。
+        # 音频驱动复用流水线产出的 TTS 音频；文本驱动使用 hifly 音色直接
+        # 由文案驱动。音频时长限制（5s~30min）由 hifly 服务校验，
+        # 失败按素材阶段降级。
+        logger.info("\n\n## generating digital human video via hifly")
+        # 前置积分预检：Token 无效或余额为 0 时尽早失败，
+        # 避免用户先消耗 LLM/TTS/素材额度后在最后一步才发现。
+        try:
+            credits_left = hifly.test_connection()
+            if credits_left <= 0:
+                _mark_task_failed(
+                    task_id,
+                    "materials",
+                    "Hifly 账户积分不足（余额为 0），请先充值后再生成数字人视频",
+                )
+                return None
+        except hifly.HiflyError as exc:
+            _mark_task_failed(
+                task_id,
+                "materials",
+                f"Hifly 连接/积分校验失败：{str(exc)}",
+            )
+            return None
+        try:
+            def progress_callback(percent):
+                # hifly 生成阶段占整条链路的大头：40% 起步，随云端进度推进到 80%，
+                # 剩余的 80~85 留给本地 whisper 转写，85 之后进入混音/压字幕。
+                sm.state.update_task(task_id, progress=40 + int(percent * 0.4))
+
+            if getattr(params, "digital_human_drive", "audio") == "tts":
+                if str(getattr(params, "digital_human_template", "") or "").strip():
+                    video_path = hifly.generate_digital_human_video_template(
+                        task_id=task_id,
+                        params=params,
+                        progress=progress_callback,
+                    )
+                else:
+                    video_path = hifly.generate_digital_human_video_tts(
+                        task_id=task_id,
+                        params=params,
+                        progress=progress_callback,
+                    )
+            else:
+                video_path = hifly.generate_digital_human_video(
+                    task_id=task_id,
+                    params=params,
+                    audio_file=audio_file,
+                    progress=progress_callback,
+                )
+            return [video_path]
+        except hifly.HiflyError as exc:
+            _mark_task_failed(
+                task_id,
+                "materials",
+                str(exc),
+            )
+            return None
     else:
         logger.info(f"\n\n## downloading videos from {params.video_source}")
         # 顺序匹配模式只在用户显式开启时生效。这里强制素材下载按关键词顺序
@@ -606,7 +700,8 @@ def get_video_materials(task_id, params, video_terms, audio_duration):
 
 
 def generate_final_videos(
-    task_id, params, downloaded_videos, audio_file, subtitle_path, audio_duration
+    task_id, params, downloaded_videos, audio_file, subtitle_path, audio_duration,
+    start_progress: int = 50,
 ):
     final_video_paths = []
     combined_video_paths = []
@@ -616,36 +711,89 @@ def generate_final_videos(
         video_music_provider is not None
         and bgm_service.should_use_bgm(params.bgm_type, params.bgm_volume)
     )
-    # 多视频生成默认会打散素材以增加差异；但“按文案顺序匹配素材”追求的是
+    # 多视频生成默认会打散素材以增加差异；但"按文案顺序匹配素材"追求的是
     # 时间线稳定性和可解释性，所以开启后所有输出都使用顺序拼接。
-    if params.match_materials_to_script:
+    # 数字人模式每次调用都消耗积分，且同一音频驱动的产物内容一致，强制只生成 1 条。
+    if params.video_source == "hifly":
+        video_count = 1
         video_concat_mode = VideoConcatMode.sequential
-    elif params.video_count == 1:
-        video_concat_mode = params.video_concat_mode
     else:
-        video_concat_mode = VideoConcatMode.random
+        video_count = params.video_count
+        if params.match_materials_to_script:
+            video_concat_mode = VideoConcatMode.sequential
+        elif params.video_count == 1:
+            video_concat_mode = params.video_concat_mode
+        else:
+            video_concat_mode = VideoConcatMode.random
     video_transition_mode = params.video_transition_mode
 
-    _progress = 50
-    for i in range(params.video_count):
+    # 进度从 start_progress 平滑推进到 100：每次合成/生成各占剩余区间的一半。
+    # 必须基于剩余区间而非固定 50，否则数字人链路（85 起步）会撞顶超过 100。
+    _progress = start_progress
+    _progress_span = 100 - start_progress
+    for i in range(video_count):
         index = i + 1
         combined_video_path = path.join(
             utils.task_dir(task_id), f"combined-{index}.mp4"
         )
-        logger.info(f"\n\n## combining video: {index} => {combined_video_path}")
-        video.combine_videos(
-            combined_video_path=combined_video_path,
-            video_paths=downloaded_videos,
-            audio_file=audio_file,
-            video_aspect=params.video_aspect,
-            video_concat_mode=video_concat_mode,
-            video_transition_mode=video_transition_mode,
-            max_clip_duration=params.video_clip_duration,
-            threads=params.n_threads,
-            clip_speed=params.video_clip_speed,
-        )
+        if params.video_source == "hifly":
+            # 数字人视频作为唯一主画面：原样输出，或画幅适配后叠加字幕/BGM。
+            source_video = downloaded_videos[0]
+            if params.digital_human_raw_output or not audio_file:
+                # raw 输出，或 hifly 音频提取失败（成片自带语音，无法再混音/
+                # 压字幕）：原样输出成片，并提示被跳过的装饰能力。
+                final_video_path = path.join(
+                    utils.task_dir(task_id), f"final-{index}.mp4"
+                )
+                logger.info(
+                    f"\n\n## using digital human video as final output: "
+                    f"{index} => {final_video_path}"
+                )
+                shutil.copyfile(source_video, final_video_path)
+                final_video_paths.append(final_video_path)
+                combined_video_paths.append(source_video)
+                if params.digital_human_raw_output:
+                    logger.warning(
+                        f"task {task_id}: raw output mode, subtitles and BGM "
+                        "are not mixed into the video"
+                    )
+                    if subtitle_path or video_music_requested:
+                        warnings.append(
+                            "raw 输出模式：字幕与配乐不会合成进视频"
+                        )
+                elif not audio_file:
+                    logger.warning(
+                        f"task {task_id}: audio extraction failed, subtitles "
+                        "and BGM are not mixed into the video"
+                    )
+                    warnings.append("音频提取失败：字幕与配乐未合成进视频")
+                _progress += _progress_span / video_count / 2
+                sm.state.update_task(task_id, progress=_progress)
+                continue
+            logger.info(
+                f"\n\n## adapting digital human video to aspect: "
+                f"{index} => {combined_video_path}"
+            )
+            video.pad_to_aspect(
+                input_path=source_video,
+                output_path=combined_video_path,
+                aspect=params.video_aspect,
+            )
+        else:
+            logger.info(f"\n\n## combining video: {index} => {combined_video_path}")
+            video.combine_videos(
+                combined_video_path=combined_video_path,
+                video_paths=downloaded_videos,
+                audio_file=audio_file,
+                video_aspect=params.video_aspect,
+                video_concat_mode=video_concat_mode,
+                video_transition_mode=video_transition_mode,
+                max_clip_duration=params.video_clip_duration,
+                threads=params.n_threads,
+                clip_speed=params.video_clip_speed,
+            )
 
-        _progress += 50 / params.video_count / 2
+        _progress += _progress_span / video_count / 2
         sm.state.update_task(task_id, progress=_progress)
 
         final_video_path = path.join(utils.task_dir(task_id), f"final-{index}.mp4")
@@ -703,7 +851,7 @@ def generate_final_videos(
                 }
             )
 
-        _progress += 50 / params.video_count / 2
+        _progress += 50 / video_count / 2
         sm.state.update_task(task_id, progress=_progress)
 
         final_video_paths.append(final_video_path)
@@ -1108,7 +1256,9 @@ def _run_pipeline(
 
     # 2. Generate terms
     video_terms = ""
-    if params.video_source != "local":
+    # 本地素材和数字人模式都不需要在线搜索关键词：本地素材由用户提供，
+    # 数字人视频由音频直接驱动，两者都省去一次 LLM 调用。
+    if params.video_source not in ("local", "hifly"):
         video_terms = generate_terms(task_id, params, video_script)
         if not video_terms:
             return _mark_task_failed(
@@ -1127,23 +1277,41 @@ def _run_pipeline(
 
     sm.state.update_task(task_id, state=const.TASK_STATE_PROCESSING, progress=20)
 
+    # hifly 文本驱动模式：语音由 hifly 端根据音色合成，跳过本地 TTS 音频，
+    # 音频在数字人视频生成后从成片提取。
+    is_hifly_tts_drive = params.video_source == "hifly" and getattr(
+        params, "digital_human_drive", "audio"
+    ) == "tts"
+
     # 3. Generate audio
-    audio_file, audio_duration, sub_maker = generate_audio(
-        task_id,
-        params,
-        video_script,
-        voice_preview=voice_preview,
-    )
-    if not audio_file:
-        return _mark_task_failed(
+    audio_file = ""
+    audio_duration = 0
+    sub_maker = None
+    if is_hifly_tts_drive:
+        if stop_at == "audio":
+            return _mark_task_failed(
+                task_id,
+                "preflight",
+                "hifly 文本驱动模式的音频由数字人视频携带，请使用 --stop-at materials 或 video",
+            )
+        logger.info("\n\n## skipping audio generation for hifly tts drive")
+    else:
+        audio_file, audio_duration, sub_maker = generate_audio(
             task_id,
-            "audio",
-            "failed to prepare narration audio",
+            params,
+            video_script,
+            voice_preview=voice_preview,
         )
+        if not audio_file:
+            return _mark_task_failed(
+                task_id,
+                "audio",
+                "failed to prepare narration audio",
+            )
 
     sm.state.update_task(task_id, state=const.TASK_STATE_PROCESSING, progress=30)
 
-    if stop_at == "audio":
+    if not is_hifly_tts_drive and stop_at == "audio":
         sm.state.update_task(
             task_id,
             state=const.TASK_STATE_COMPLETE,
@@ -1153,11 +1321,39 @@ def _run_pipeline(
         return {"audio_file": audio_file, "audio_duration": audio_duration}
 
     # 4. Generate subtitle
-    subtitle_path = generate_subtitle(
-        task_id, params, video_script, sub_maker, audio_file
-    )
+    subtitle_path = ""
+    later_subtitle = False
+    if is_hifly_tts_drive:
+        if getattr(params, "digital_human_subtitle_show", True):
+            # hifly 内置字幕（st_show=1），本地字幕链路不再叠加。
+            logger.info("\n\n## using hifly built-in subtitle, skip local subtitle generation")
+            if stop_at == "subtitle":
+                # 字幕由 hifly 直接内置在成片中，字幕阶段即已完成。
+                sm.state.update_task(
+                    task_id,
+                    state=const.TASK_STATE_COMPLETE,
+                    progress=100,
+                    subtitle_path="",
+                )
+                return {"subtitle_path": ""}
+        else:
+            if stop_at == "subtitle":
+                return _mark_task_failed(
+                    task_id,
+                    "preflight",
+                    "hifly 文本驱动模式的本地字幕在数字人视频生成后转写，请使用 --stop-at materials 或 video",
+                )
+            logger.info(
+                "\n\n## hifly built-in subtitle disabled, "
+                "will transcribe subtitles after video generation"
+            )
+            later_subtitle = True
+    else:
+        subtitle_path = generate_subtitle(
+            task_id, params, video_script, sub_maker, audio_file
+        )
 
-    if stop_at == "subtitle":
+    if not is_hifly_tts_drive and stop_at == "subtitle":
         sm.state.update_task(
             task_id,
             state=const.TASK_STATE_COMPLETE,
@@ -1170,7 +1366,7 @@ def _run_pipeline(
 
     # 5. Get video materials
     downloaded_videos = get_video_materials(
-        task_id, params, video_terms, audio_duration
+        task_id, params, video_terms, audio_duration, audio_file=audio_file
     )
     if not downloaded_videos:
         return _mark_task_failed(
@@ -1178,6 +1374,41 @@ def _run_pipeline(
             "materials",
             "failed to prepare video materials",
         )
+
+    # hifly 文本驱动：成片自带语音，提取音频供 BGM 混音与 whisper 字幕使用。
+    # 提取失败不能丢弃已成片：降级为无本地字幕/BGM 的原样输出。
+    if is_hifly_tts_drive:
+        audio_file = path.join(utils.task_dir(task_id), "audio.mp3")
+        try:
+            hifly.extract_audio(downloaded_videos[0], audio_file)
+            audio_duration = math.ceil(voice.get_audio_duration(audio_file))
+        except hifly.HiflyError as exc:
+            logger.warning(
+                f"task {task_id}: failed to extract audio from digital human "
+                f"video: {exc}; video will be produced without local "
+                "subtitles/BGM"
+            )
+            audio_file = ""
+            audio_duration = 0
+        if later_subtitle and audio_file:
+            # 数字人文本驱动没有本地 TTS 的 sub_maker 时间轴，必须用
+            # Whisper 从成片音频转写；转写期间推进进度让用户感知处理中。
+            sm.state.update_task(task_id, progress=80)
+            subtitle_path = generate_subtitle(
+                task_id, params, video_script, None, audio_file,
+                force_whisper=True,
+            )
+            sm.state.update_task(task_id, progress=85)
+            if not subtitle_path:
+                logger.warning(
+                    f"task {task_id}: local whisper subtitle generation "
+                    "failed, video will be produced without subtitles"
+                )
+        elif later_subtitle:
+            logger.warning(
+                f"task {task_id}: audio extraction failed, skip local "
+                "whisper subtitle generation"
+            )
 
     if stop_at == "materials":
         sm.state.update_task(
@@ -1188,7 +1419,15 @@ def _run_pipeline(
         )
         return {"materials": downloaded_videos}
 
-    sm.state.update_task(task_id, state=const.TASK_STATE_PROCESSING, progress=50)
+    # 数字人链路在 hifly 生成阶段已推进到 80%（tts 驱动再经 whisper 到 85%），
+    # 从这里续走混音/压字幕，避免进度回退；素材混剪链路保持从 50% 起步。
+    if is_hifly_tts_drive:
+        synth_start = 85
+    elif params.video_source == "hifly":
+        synth_start = 80
+    else:
+        synth_start = 50
+    sm.state.update_task(task_id, state=const.TASK_STATE_PROCESSING, progress=synth_start)
 
     # 仅完整视频生成流程才需要处理视频拼接模式；
     # 这样可以避免 /subtitle 和 /audio 这类请求访问不存在的字段。
@@ -1203,6 +1442,7 @@ def _run_pipeline(
         audio_file,
         subtitle_path,
         audio_duration,
+        start_progress=synth_start,
     )
 
     if not final_video_paths:
@@ -1249,6 +1489,28 @@ def _run_pipeline(
         "cross_post_owner": _cross_post_process_owner if should_cross_post else None,
         "warnings": generation_warnings or None,
     }
+    if later_subtitle and not subtitle_path:
+        # 本地字幕转写失败也要让用户知道原因，而不是静默产出无字幕视频。
+        warning = (
+            "本地字幕生成失败：Whisper 未能从成片音频转写字幕，"
+            "视频已生成但不带字幕"
+        )
+        if kwargs.get("warnings"):
+            kwargs["warnings"] = kwargs["warnings"] + [warning]
+        else:
+            kwargs["warnings"] = [warning]
+    # 任务收尾：从第一个成片抽一帧生成封面图（作品卡片展示用）。
+    # 抽帧失败不影响任务完成，仅记录告警。
+    cover_file = None
+    if final_video_paths:
+        first_video = final_video_paths[0]
+        cover_path = path.join(utils.task_dir(task_id), "cover.jpg")
+        if utils.generate_video_cover(first_video, cover_path):
+            # 与 videos 一致存绝对路径：API 层按任务目录解析才能转成 URL。
+            cover_file = cover_path
+            kwargs["cover"] = cover_file
+        else:
+            logger.warning(f"task {task_id}: cover generation skipped/failed")
     sm.state.update_task(
         task_id, state=const.TASK_STATE_COMPLETE, progress=100, **kwargs
     )

@@ -60,6 +60,12 @@ class TestWebuiBackgroundMusic(unittest.TestCase):
         # CI 没有本机 config.toml 中保存的语言。显式覆盖 session locale，既能
         # 复现 CI 的英文默认值，也能保护开发者常用的中文界面回归。
         app.session_state["ui_language"] = locale
+        # 多用户体系：注入已登录会话（WebUI 现在要求登录后才渲染主界面）。
+        app.session_state["current_user"] = {
+            "id": 1,
+            "username": "admin",
+            "role": "admin",
+        }
         app.run()
         source_select = self._widget_by_key(app.selectbox, "bgm_type_select")
         # stable_selectbox 的真实选项是业务值，展示文案才会随 locale 变化。
@@ -69,6 +75,12 @@ class TestWebuiBackgroundMusic(unittest.TestCase):
     def _open_sonilo_bgm_panel(self, locale):
         app = AppTest.from_file(str(WEBUI_MAIN), default_timeout=30)
         app.session_state["ui_language"] = locale
+        # 多用户体系：注入已登录会话（WebUI 现在要求登录后才渲染主界面）。
+        app.session_state["current_user"] = {
+            "id": 1,
+            "username": "admin",
+            "role": "admin",
+        }
         app.run()
         source_select = self._widget_by_key(app.selectbox, "bgm_type_select")
         source_select.set_value("sonilo").run()
@@ -77,6 +89,12 @@ class TestWebuiBackgroundMusic(unittest.TestCase):
     def _open_elevenlabs_bgm_panel(self, locale):
         app = AppTest.from_file(str(WEBUI_MAIN), default_timeout=30)
         app.session_state["ui_language"] = locale
+        # 多用户体系：注入已登录会话（WebUI 现在要求登录后才渲染主界面）。
+        app.session_state["current_user"] = {
+            "id": 1,
+            "username": "admin",
+            "role": "admin",
+        }
         app.run()
         source_select = self._widget_by_key(app.selectbox, "bgm_type_select")
         source_select.set_value("elevenlabs").run()
@@ -321,6 +339,12 @@ class TestWebuiBackgroundMusic(unittest.TestCase):
         ):
             app = AppTest.from_file(str(WEBUI_MAIN), default_timeout=30)
             app.session_state["ui_language"] = "en"
+            # 多用户体系：注入已登录会话（WebUI 现在要求登录后才渲染主界面）。
+            app.session_state["current_user"] = {
+                "id": 1,
+                "username": "admin",
+                "role": "admin",
+            }
             app.run()
             self._widget_by_key(
                 app.selectbox, "tts_server_select"

@@ -9,6 +9,8 @@ from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
+from PIL import ImageFont
+
 from moviepy import (
     ImageClip,
     VideoFileClip,
@@ -1044,6 +1046,124 @@ class TestMaterialResolutionTolerance(unittest.TestCase):
     def test_rejects_genuinely_low_resolution_material(self):
         self.assertFalse(vd.is_material_resolution_acceptable(320, 240))
 
+
+
+class TestVoxSubtitleRenderer(unittest.TestCase):
+    """Vox 纸艺风字幕渲染器测试。"""
+
+    def setUp(self):
+        self.font_path = str(Path(utils.font_dir()) / "STHeitiMedium.ttc")
+        if not os.path.isfile(self.font_path):
+            self.skipTest("STHeitiMedium.ttc font is not available")
+
+    def _params(self, **overrides):
+        values = dict(
+            video_subject="test",
+            font_size=40,
+            text_fore_color="#FFFFFF",
+            stroke_color="#000000",
+            stroke_width=1.5,
+            subtitle_position="bottom",
+            custom_position=70.0,
+        )
+        values.update(overrides)
+        return types.SimpleNamespace(**values)
+
+    def test_vox_wrap_text_breaks_chinese_by_character(self):
+        font = ImageFont.truetype(self.font_path, 40)
+        lines = vd._vox_wrap_text("这是一段很长的中文字幕用来测试换行逻辑", font, 300)
+        self.assertGreater(len(lines), 1)
+        for line in lines:
+            self.assertLessEqual(font.getlength(line), 300)
+
+    def test_vox_wrap_text_breaks_english_by_word(self):
+        font = ImageFont.truetype(self.font_path, 40)
+        text = "This is a fairly long English subtitle line for testing"
+        lines = vd._vox_wrap_text(text, font, 300)
+        self.assertGreater(len(lines), 1)
+        for line in lines:
+            self.assertLessEqual(font.getlength(line), 300)
+
+    def test_create_vox_text_clip_returns_positioned_image_clip(self):
+        params = self._params()
+        clip = vd._create_vox_text_clip(
+            subtitle_item=((0.0, 3.0), "你好世界"),
+            params=params,
+            font_path=self.font_path,
+            video_width=1080,
+            video_height=1920,
+        )
+        self.assertIsNotNone(clip)
+        self.assertGreater(clip.w, 0)
+        self.assertGreater(clip.h, 0)
+        self.assertEqual(clip.start, 0.0)
+        self.assertEqual(clip.end, 3.0)
+
+    def test_generate_video_uses_vox_renderer_when_configured(self):
+        """subtitle_renderer=vox 时走纸艺渲染分支而不是经典 MoviePy 分支。"""
+        params = vd.VideoParams(
+            video_subject="test",
+            subtitle_enabled=True,
+            subtitle_renderer="vox",
+            font_name="STHeitiMedium.ttc",
+            bgm_type="",
+        )
+        source_video = _FakeMoviePyClip()
+        voice_source = _FakeMoviePyClip()
+        final_video = _FakeMoviePyClip()
+        source_video.with_audio_result = final_video
+        class _FakeSubtitleClip:
+            """最小 SubtitlesClip 替身：需要支持 ExitStack 上下文管理器协议。"""
+
+            def __init__(self, subtitles):
+                self.subtitles = subtitles
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        fake_sub = _FakeSubtitleClip([((0.0, 1.0), "测试字幕")])
+
+        def _fake_composite(clips, **kwargs):
+            # 字幕合成返回第一个 clip（源视频），保持后续 with_audio 链路可用
+            return clips[0] if clips else _FakeMoviePyClip()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            subtitle_path = os.path.join(tmp, "sub.srt")
+            with open(subtitle_path, "w", encoding="utf-8") as sub_file:
+                sub_file.write(
+                    "1\n00:00:00,000 --> 00:00:01,000\n测试字幕\n"
+                )
+
+            with (
+                patch.object(vd, "_open_video_clip_quietly", return_value=source_video),
+                patch.object(vd, "AudioFileClip", return_value=voice_source),
+                patch.object(vd, "CompositeAudioClip"),
+                patch.object(vd, "_write_videofile_with_codec_fallback"),
+                patch.object(vd, "_get_configured_video_codec", return_value="libx264"),
+                patch.object(vd, "SubtitlesClip", return_value=fake_sub),
+                patch.object(
+                    vd, "CompositeVideoClip", side_effect=_fake_composite
+                ),
+                patch.object(
+                    vd, "_create_vox_text_clip", return_value=_FakeMoviePyClip()
+                ) as vox_clip,
+                patch.object(vd, "TextClip") as text_clip,
+            ):
+                vd.generate_video(
+                    video_path="combined.mp4",
+                    audio_path="voice.mp3",
+                    subtitle_path=subtitle_path,
+                    output_file="final.mp4",
+                    params=params,
+                )
+
+        vox_clip.assert_called_once()
+        # 经典分支（create_text_clip）内部使用 TextClip；vox 分支不使用，
+        # 因此 TextClip 未被调用即证明没有走经典渲染路径。
+        text_clip.assert_not_called()
 
 if __name__ == "__main__":
     unittest.main()
